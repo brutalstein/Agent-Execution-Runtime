@@ -284,6 +284,10 @@ fn routing_rejects_shell_builtins_and_normalizes_paths() {
         "git",
         &["status".into()],
     );
+    assert!(
+        routed.contains("run") && routed.contains("-- git status"),
+        "expected routed command to invoke aer run -- git status: {routed}"
+    );
     #[cfg(windows)]
     {
         assert!(
