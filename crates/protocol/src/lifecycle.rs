@@ -27,7 +27,11 @@ impl ExecutionState {
         let permitted = match self {
             Self::Accepted => matches!(
                 next,
-                Self::Running | Self::Cancelled | Self::SpawnFailed | Self::Indeterminate
+                Self::Running
+                    | Self::Cancelled
+                    | Self::TimedOut
+                    | Self::SpawnFailed
+                    | Self::Indeterminate
             ),
             Self::Running => matches!(
                 next,
@@ -66,6 +70,7 @@ mod tests {
         let allowed = [
             (Accepted, Running),
             (Accepted, Cancelled),
+            (Accepted, TimedOut),
             (Accepted, SpawnFailed),
             (Accepted, Indeterminate),
             (Running, Exited),

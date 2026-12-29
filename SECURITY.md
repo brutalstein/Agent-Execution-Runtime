@@ -1,6 +1,6 @@
 # Security and threat model
 
-Phase 0 only performs validation and pure admission calculations. No subprocess execution, isolation, network service, credential management or remote access is implemented.
+The phase 1a candidate adds in-process orchestration and bounded raw-output retention for trusted backend implementations. No production subprocess backend, isolation, network service, credential management or remote access is implemented. Test-only fixture subprocesses are not a sandbox or production backend. Backend reports and capability declarations are not independent evidence of actual enforcement. Retained output may contain secrets; do not log it by default.
 
 ## Threats for subsequent phases
 

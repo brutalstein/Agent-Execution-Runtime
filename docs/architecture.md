@@ -31,3 +31,7 @@ The artifact store, scheduler, context engine, cache and remote execution adapte
 ## ADR-0006: Licensing
 
 The repository already has an MIT license. Preserve it; evaluate new dependencies and notices before adding them. Any change in project license requires an explicit maintainer decision.
+
+## ADR-0007: Separate orchestration from native supervision
+
+The runtime crate depends on protocol and owns single-dispatch orchestration, cancellation intent, local IDs, bounded byte retention and receipt normalization. Native backends remain a separate next milestone. Backend capability declarations and cleanup reports come from trusted code and require enforcement tests; this layer cannot preempt a blocked supervisor or certify an OS sandbox. Test-only subprocess fixtures validate native argument and exit behavior, not general process-tree containment. No shell, cache, or network service is introduced.

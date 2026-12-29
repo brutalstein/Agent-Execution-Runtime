@@ -14,6 +14,14 @@ PR verification checks out the immutable head commit explicitly rather than rely
 
 Phase-0 tests do not verify process execution, cancellation races, sandboxing, actual agent compatibility, or performance. Future integration tests must use real subprocesses and a deterministic helper binary, never production secrets or live user repositories.
 
+## Phase 1a additions
+
+- Run workspace tests and Clippy with all features in CI; default release builds exclude the test-only fixture binary.
+- Scripted backend tests cover validation/admission before dispatch, pre-cancellation, nonzero exit, unconfirmed cleanup, excessive capture, indeterminate results, contradictory control claims, and local IDs.
+- Capture tests exercise interleaved binary streams, exact and exceeded combined budgets, incomplete streams, partitioned chunks, and redacted Debug output.
+- Native fixture tests exercise literal Unicode/quoted/empty argument transport, real nonzero exit status, and separate raw stdout/stderr on each matrix OS. They intentionally use a bounded deterministic child only, not a general execution backend.
+- Neither scripted nor fixture tests prove timeout enforcement, descendant cleanup, race safety, sandboxing or runtime performance.
+
 ## Acceptance discipline
 
 - Reproduce failure, add a regression test, fix the root cause, then rerun relevant tests.

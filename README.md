@@ -2,7 +2,7 @@
 
 An experimental, correctness-first foundation for portable and verifiable AI-agent execution.
 
-**Status: phase 0, pre-runtime.** This branch implements bounded request validation, fail-closed capability admission, and a lifecycle transition model. It does not execute requested commands, enforce OS isolation, provide an MCP server, optimize tokens, or claim faster performance than Fastsh or RTK. A successful plan means only that a request is structurally valid.
+**Status: phase 1a candidate, pre-native-runtime.** This branch adds an in-process backend boundary, local receipts, cancellation intent and bounded binary output retention to phase 0's validation, admission and lifecycle rules. Native fixture tests exercise real subprocess argument/exit behavior on CI; no production backend is included. It does not execute requested commands, enforce OS isolation, provide an MCP server, optimize tokens, or claim faster performance than Fastsh or RTK. A successful plan means only that a request is structurally valid.
 
 ## Design
 
@@ -18,12 +18,12 @@ Install Rust via https://rustup.rs/; the checked-in toolchain file selects Rust 
 
     cargo run --locked -p aer-cli -- doctor
     cargo run --locked -p aer-cli -- plan git status
-    cargo test --workspace --locked
-    cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo test --workspace --all-features --locked
+    cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
     cargo fmt --all -- --check
     cargo build --workspace --release --locked
 
-Doctor and plan are offline diagnostics, not an execution service.
+Doctor and plan are offline diagnostics, not an execution service. The test-fixtures feature enables a deterministic helper binary for CI; it is excluded from default release builds.
 
 ## Engineering record
 
