@@ -22,7 +22,19 @@ See docs/windows-supervisor.md for the scoped Job Object supervisor, explicit op
 
 Operator-configured process and committed-memory quotas, independent live process-handle checks, repeated launch failure/handle-leak checks, native ARM64 CI. Gate: all four platforms and dedicated native tests pass. Further native failure injection and CPU/disk quotas remain open; see docs/windows-hardening.md.
 
-## Phase 1b remaining: first trusted-local execution
+## Phase 1c: cooperative Unix native execution (candidate)
+
+See docs/unix-supervisor.md. Native Linux/macOS tests plus unchanged Windows regression gate. Cooperative cleanup requires explicit operator opt-in and is not full process-tree containment. Indeterminate results quarantine the instance. Strong containment, quotas and comprehensive fault injection remain open.
+
+## Phase 1c hardening (candidate)
+
+Native parent descriptor-inventory regression, independent concurrent
+group cancellation and missing-wait-ownership checks. Require the full
+four-platform gate. Explicitly document ambient descriptor inheritance;
+a fail-closed child descriptor boundary, per-process quotas, stronger
+containment and full native error injection are still open.
+
+## Phase 1b/1c remaining: first trusted-local execution
 
 Implement a minimal, explicit local direct-exec path; reject untrusted callers. Define executable/cwd/env authorization, native argument fidelity, no-shell default, bounded streaming, timeout/cancellation, real exit status, cleanup and indeterminate outcomes. Windows and Unix process-tree containment need native tests; never represent that containment as a sandbox. Wire schemas and golden fixtures only when real semantics exist. Gate: native CI proves no false success, bounded output and cleanup on every claimed platform, including descendant-held pipes and failure injection.
 

@@ -1,6 +1,6 @@
 # Security and threat model
 
-The Phase 1b-Windows candidate adds a trusted-local native backend behind the in-process runtime. It is not a sandbox or remote service; only explicitly operator-approved native EXEs, trusted callers and trusted directories are supported. The job controls ordinary job members, not filesystem access, network, IPC or privileges. Required isolation/network denial are refused. Backend reports and capability declarations are not independent evidence of enforcement. Retained output may contain secrets; do not log it by default. See docs/windows-supervisor.md for exact boundaries.
+The Windows and Phase 1c Unix candidates add trusted-local native backends behind the in-process runtime. Unix process groups permit descendants to leave; require explicit operator acceptance of cooperative cleanup. See docs/unix-supervisor.md. It is not a sandbox or remote service; only explicitly operator-approved native EXEs, trusted callers and trusted directories are supported. The job controls ordinary job members, not filesystem access, network, IPC or privileges. Required isolation/network denial are refused. Backend reports and capability declarations are not independent evidence of enforcement. Retained output may contain secrets; do not log it by default. See docs/windows-supervisor.md for exact boundaries.
 
 ## Threats for subsequent phases
 
@@ -12,6 +12,14 @@ Never claim a complete sandbox for a trusted-local backend. Do not expose truste
 
 ## Supply chain and reporting
 
-Use locked builds, review dependency updates and pin GitHub Actions to reviewed full commit SHAs. Phase 0 and 1a had no third-party Rust dependencies. Phase 1b pins windows-sys and windows-link only for the Windows backend. Review native unsafe code separately if introduced.
+Use locked builds, review dependency updates and pin GitHub Actions to reviewed full commit SHAs. Phase 0 and 1a had no third-party Rust dependencies. Phase 1b pins windows-sys and windows-link for Windows. Phase 1c pins libc for Linux/macOS. Review native unsafe code separately if introduced.
 
 Report suspected vulnerabilities privately to the repository maintainer, preferably through GitHub's private vulnerability reporting if enabled. Do not post exploit details publicly. No security response SLA or supported production version is promised during phase 0.
+
+## Unix descriptor inheritance
+
+The current trusted-local Unix backend relies on the embedding host to
+mark unrelated descriptors close-on-exec. The parent FD inventory tests
+do not verify isolation of inherited child handles. Do not expose this
+backend to untrusted callers or claim a secure descriptor boundary until
+native enforcement and negative tests establish it.

@@ -30,6 +30,18 @@ The dedicated Windows crate adds native supervisor tests under all-features CI, 
 
 See docs/windows-hardening.md. The native job matrix adds Windows ARM64, quota positive/negative controls, live independent process-handle termination evidence, and repeated success/failure handle-count regression. Record results for the exact candidate SHA; native ARM64 must actually execute tests. The leak test is a regression, not a comprehensive proof.
 
+## Unix supervisor candidate
+
+Dedicated native Linux/macOS integration tests run in addition to all-feature workspace checks. Verify literal arguments, signal and code results, output budget, deadline, cancellation, independent descendant heartbeat, malformed executable refusal and cooperative-scope authorization. A remaining zombie group is explicitly uncertain; a heartbeat test is not proof of escaped-descendant containment. All four CI platforms must pass. Darwin unreaped-group EPERM is tested independently; it never substitutes for post-reap ESRCH or observed root status. Repeated short exits verify backend reusability.
+
+## Unix hardening candidate
+
+Native Linux/macOS CI additionally runs the isolated descriptor-inventory
+regression and independent concurrent-group cancellation test. The
+descriptor test has a positive control and covers 68 post-warmup
+execution attempts; it does not prove child descriptor inheritance
+is restricted. The Unix trust boundary documents this explicitly.
+
 ## Acceptance discipline
 
 - Reproduce failure, add a regression test, fix the root cause, then rerun relevant tests.

@@ -159,6 +159,7 @@ impl Backend for WindowsBackend {
         BackendCapabilities {
             direct_exec: true,
             process_tree_cleanup: true,
+            cooperative_process_group: false,
             filesystem_isolation: false,
             network_deny: false,
             max_timeout_ms: MAX_TIMEOUT_MS,
