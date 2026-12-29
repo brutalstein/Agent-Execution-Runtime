@@ -9,7 +9,10 @@ use std::{
 };
 
 use aer_protocol::{BackendCapabilities, MAX_OUTPUT_BYTES, MAX_TIMEOUT_MS, ValidatedRequest};
-use aer_runtime::{AuthorizationError, Backend, BackendReport, ExecutionControl, NotStarted};
+use aer_runtime::{
+    AuthorizationError, Backend, BackendOutcome, BackendReport, ConfiguredResourceLimits,
+    ExecutionControl, NotStarted, ResourceEvidence,
+};
 
 const MAX_ENV_BYTES: usize = 65_536;
 
@@ -45,6 +48,16 @@ impl std::error::Error for ConfigError {}
 pub(crate) struct ResourceGroupConfig {
     pub(crate) parent: PathBuf,
     pub(crate) limits: aer_linux_resources::ResourceLimits,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn to_configured_limits(rg: &ResourceGroupConfig) -> ConfiguredResourceLimits {
+    ConfiguredResourceLimits {
+        cpu_millis: Some(rg.limits.cpu_millis()),
+        cpu_rate_percent: None,
+        memory_bytes: Some(rg.limits.memory_bytes()),
+        max_tasks: Some(rg.limits.tasks()),
+    }
 }
 
 pub(crate) struct ApprovedProgram {
@@ -168,6 +181,12 @@ impl UnixBackend {
         self.resource_group.as_ref().map(|rg| rg.limits)
     }
 
+    /// True after an unconfirmed cleanup or unresolved resource failure has
+    /// quarantined this backend instance against further launches.
+    pub fn is_quarantined(&self) -> bool {
+        self.unavailable
+    }
+
     #[cfg(test)]
     pub(crate) fn program(&self, alias: &str) -> Option<&ApprovedProgram> {
         self.programs.get(alias)
@@ -183,6 +202,17 @@ impl Backend for UnixBackend {
         #[cfg(target_os = "macos")]
         {
             "aer-backend-unix-darwin"
+        }
+    }
+
+    fn requested_resources(&self) -> Option<ConfiguredResourceLimits> {
+        #[cfg(target_os = "linux")]
+        {
+            self.resource_group.as_ref().map(to_configured_limits)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            None
         }
     }
 
@@ -213,19 +243,34 @@ impl Backend for UnixBackend {
         request: &ValidatedRequest,
         control: &ExecutionControl<'_>,
     ) -> BackendReport {
+        self.execute_with_evidence(request, control).report
+    }
+
+    fn execute_with_evidence(
+        &mut self,
+        request: &ValidatedRequest,
+        control: &ExecutionControl<'_>,
+    ) -> BackendOutcome {
+        let requested = self.requested_resources();
         if self.unavailable {
-            return BackendReport::NotStarted(NotStarted::SpawnFailed);
+            return BackendOutcome {
+                report: BackendReport::NotStarted(NotStarted::SpawnFailed),
+                resources: ResourceEvidence::requested_not_started(requested),
+            };
         }
         let Some(program) = self.programs.get(request.program()) else {
-            return BackendReport::NotStarted(NotStarted::SpawnFailed);
+            return BackendOutcome {
+                report: BackendReport::NotStarted(NotStarted::SpawnFailed),
+                resources: ResourceEvidence::requested_not_started(requested),
+            };
         };
         #[cfg(target_os = "linux")]
-        let (report, reusable) =
+        let (outcome, reusable) =
             crate::native::execute(program, self.resource_group.as_ref(), request, control);
         #[cfg(target_os = "macos")]
-        let (report, reusable) = crate::native::execute(program, request, control);
+        let (outcome, reusable) = crate::native::execute(program, request, control);
         self.unavailable = !reusable;
-        report
+        outcome
     }
 }
 

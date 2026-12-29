@@ -14,6 +14,7 @@ use std::{
 };
 
 use aer_protocol::ValidatedRequest;
+use aer_runtime::{ExecutionControl, NotStarted};
 
 use crate::config::ApprovedProgram;
 
@@ -164,16 +165,21 @@ impl NativeChild {
         if self.pid <= 1 {
             return Err(io::Error::other("invalid owned child PID"));
         }
-        let mut status = 0;
-        // SAFETY: positive exclusively owned child PID and writable status.
-        let result = unsafe { libc::waitpid(self.pid, &mut status, flags) };
-        if result == self.pid {
-            self.pid = 0;
-            Ok(Some(ExitStatus::from_raw(status)))
-        } else if result == 0 {
-            Ok(None)
-        } else {
-            Err(io::Error::last_os_error())
+        loop {
+            let mut status = 0;
+            // SAFETY: positive exclusively owned child PID and writable status.
+            let result = unsafe { libc::waitpid(self.pid, &mut status, flags) };
+            if result == self.pid {
+                self.pid = 0;
+                return Ok(Some(ExitStatus::from_raw(status)));
+            }
+            if result == 0 {
+                return Ok(None);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
         }
     }
 
@@ -201,6 +207,90 @@ fn pointers(strings: &[CString]) -> Vec<*mut libc::c_char> {
         .collect()
 }
 
+pub(super) enum DarwinLaunch {
+    Spawned(NativeChild),
+    Stopped(NotStarted),
+    Failed,
+}
+
+pub(super) fn launch_with_hook(
+    program: &ApprovedProgram,
+    request: &ValidatedRequest,
+    control: &ExecutionControl<'_>,
+    before_spawn: &dyn Fn(&ExecutionControl<'_>),
+) -> DarwinLaunch {
+    let Ok(cwd) = CString::new(program.cwd().as_os_str().as_bytes()) else {
+        return DarwinLaunch::Failed;
+    };
+    let mut args = vec![program.executable().clone()];
+    for arg in request.args() {
+        let Ok(value) = CString::new(arg.as_bytes()) else {
+            return DarwinLaunch::Failed;
+        };
+        args.push(value);
+    }
+    let argv = pointers(&args);
+    let environment = pointers(program.environment());
+    let Ok((stdout, stdout_writer)) = checked_pipe() else {
+        return DarwinLaunch::Failed;
+    };
+    let Ok((stderr, stderr_writer)) = checked_pipe() else {
+        return DarwinLaunch::Failed;
+    };
+    let Ok(attrs) = Attributes::new() else {
+        return DarwinLaunch::Failed;
+    };
+    let Ok(mut actions) = FileActions::new() else {
+        return DarwinLaunch::Failed;
+    };
+    if actions
+        .configure(&cwd, &stdout_writer, &stderr_writer)
+        .is_err()
+    {
+        return DarwinLaunch::Failed;
+    }
+
+    // Recheck cancellation and deadline after pipe/attribute/file-action
+    // preparation and immediately before posix_spawn.
+    before_spawn(control);
+    if control.is_cancelled() {
+        return DarwinLaunch::Stopped(NotStarted::Cancelled);
+    }
+    if control.deadline_elapsed() {
+        return DarwinLaunch::Stopped(NotStarted::DeadlineElapsed);
+    }
+
+    let mut pid = 0;
+    // SAFETY: all strings and NULL-terminated pointer arrays are valid
+    // until the synchronous call returns. POSIX argv/envp pointers have
+    // mutable historical types but posix_spawn does not mutate strings.
+    // The actions/attributes are live; writers remain owned. Use the
+    // exact absolute path, not posix_spawnp or a shell fallback.
+    if check(unsafe {
+        libc::posix_spawn(
+            &mut pid,
+            program.executable().as_ptr(),
+            &actions.0,
+            &attrs.0,
+            argv.as_ptr(),
+            environment.as_ptr(),
+        )
+    })
+    .is_err()
+    {
+        return DarwinLaunch::Failed;
+    }
+
+    // No fallible setup remains between successful launch and handing
+    // ownership to Root. Dropping the parent writers permits EOF.
+    DarwinLaunch::Spawned(NativeChild {
+        pid,
+        stdout: Some(stdout),
+        stderr: Some(stderr),
+    })
+}
+
+#[cfg(test)]
 pub(super) fn launch(
     program: &ApprovedProgram,
     request: &ValidatedRequest,
@@ -218,12 +308,6 @@ pub(super) fn launch(
     let mut actions = FileActions::new()?;
     actions.configure(&cwd, &stdout_writer, &stderr_writer)?;
     let mut pid = 0;
-
-    // SAFETY: all strings and NULL-terminated pointer arrays are valid
-    // until the synchronous call returns. POSIX argv/envp pointers have
-    // mutable historical types but posix_spawn does not mutate strings.
-    // The actions/attributes are live; writers remain owned. Use the
-    // exact absolute path, not posix_spawnp or a shell fallback.
     check(unsafe {
         libc::posix_spawn(
             &mut pid,
@@ -234,9 +318,6 @@ pub(super) fn launch(
             environment.as_ptr(),
         )
     })?;
-
-    // No fallible setup remains between successful launch and handing
-    // ownership to Root. Dropping the parent writers permits EOF.
     Ok(NativeChild {
         pid,
         stdout: Some(stdout),

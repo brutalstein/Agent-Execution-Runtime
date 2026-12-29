@@ -88,9 +88,29 @@ step. See docs/linux-resources.md.
   primitive probes) and `aer-cgroup-runtime-probe` (6 end-to-end
   `Runtime<UnixBackend>` delegated cgroup probes: `pids.max`,
   `memory.max` OOM `SIGKILL`, `cpu.max`, `setsid()` session-escaping
-  descendant killed by `cgroup.kill`, cgroup FD non-inheritance, and
+  descendant cleanup via `cgroup.kill`, cgroup FD non-inheritance, and
   spawn-failure cgroup removal + backend reuse) as an ordinary non-root
   user on Ubuntu CI.
+
+## Phase 2e candidate
+
+- Narrow deterministic failure-injection seams verify: partial cgroup
+  configuration cleanup vs unresolved cleanup error propagation, limit
+  readback mismatch, attachment preparation failure, pre-exec
+  attachment failure, cancellation and deadline expiration after
+  resource preparation but before OS spawn, native launch failure after
+  preparation, pipe nonblocking failure (`exceptional_cleanup`),
+  interrupted `reap` (`EINTR` retry), `signal_group`/`reap`/snapshot/
+  `TerminateJobObject` failures and backend quarantine, cleanup deadline
+  expiration, exact-once cleanup / duplicate-drop prevention, repeated
+  recoverable execution, repeated barrier-synchronized concurrent waves,
+  and non-fabricated `ResourceEvidence`/`CleanupEvidence`.
+- Local Windows x64 verification covers `aer-protocol`, `aer-runtime`,
+  `aer-cli`, pure `aer-linux-resources` metrics/ownership tests, and
+  all native `aer-backend-windows` unit, supervisor, and handle-leak
+  tests. Native Linux, macOS, Windows ARM64, and real delegated Linux
+  cgroup v2 probes require execution on those hosts / CI before marking
+  Phase 2e verified.
 
 ## Acceptance discipline
 

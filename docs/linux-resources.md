@@ -8,6 +8,17 @@ hostile-code containment claim).
 
 ## Ownership and limits
 
+`Group` tracks ownership with an exact-once `OwnershipToken`: explicit
+`Group::remove` releases ownership before returning so `Drop` never
+executes a redundant or unsafe second removal. `Group::create` returns
+`Result<Group, CreateError>`; if limit configuration or readback fails
+after directory creation, it explicitly removes the directory and
+propagates any removal failure via `CreateError::cleanup_error()` so
+callers can quarantine rather than silently leaking an unmanaged group.
+`Group::read_metrics()` captures `cpu.stat`, optional `memory.peak`,
+`memory.events`, and `pids.events` before group removal without
+fabricating missing counters as zero.
+
 An operator supplies an absolute, exclusively delegated cgroup v2
 parent below /sys/fs/cgroup, immediately above the supervisor's own
 leaf, in the ordinary unified host mount layout. The parent must have

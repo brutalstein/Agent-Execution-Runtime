@@ -32,6 +32,10 @@ Backend reports distinguish known non-execution, termination with cleanup eviden
 
 Output is raw bytes with one aggregate retention budget across stdout/stderr, plus independent truncation and stream-completeness flags; unavailable is distinct from empty. A returned capture exceeding the request budget is discarded and the outcome becomes Indeterminate. The buffer does not enforce process I/O, pipe cleanup, or a whole-process memory budget. Runtime IDs are not durable/global and receipts are not signed evidence. No automatic retry. No wire service, OS sandbox, or production execution API is exposed.
 
+## Phase 2e resource and cleanup evidence (in-process only)
+
+Receipts separately record `CleanupEvidence` (`NotApplicable`, `Confirmed`, `Unconfirmed`) and `ResourceEvidence` distinguishing operator-requested limits, configuration outcome (`NotRequested`, `Configured`, `Failed`), readback-verified configured limits, and observed resource metrics (`Unavailable`, `Partial`, `Complete`). Unsupported or unreadable OS counters remain `None`/`Unavailable` and are never fabricated as zero. Pre-launch cancellation or deadline expiration rechecked after resource preparation must dispose of unused resources cleanly to produce `NotStarted`; failed disposal of owned resources must report `Indeterminate` and quarantine the backend. Unconfirmed cleanup or indeterminate post-launch failure quarantines both Windows and Unix backends.
+
 ## Deferred wire/result requirements
 
 Before exposing an execution API, define bounded serialization, opaque operation identity, request correlation, deadlines, cancellation acknowledgment, terminal outcome and process exit code as separate fields, output completeness/truncation, artifact integrity, policy evidence and backend identity. Output truncation MUST be explicit. An indeterminate operation MUST NOT be automatically replayed. Reject unknown mandatory requirements and unsupported versions. No cache hit may masquerade as a new execution. A complete wire schema and golden vectors are a phase-1 gate, not implemented here.

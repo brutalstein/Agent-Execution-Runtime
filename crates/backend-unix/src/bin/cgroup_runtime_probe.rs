@@ -29,7 +29,8 @@ mod linux {
     use aer_backend_unix::{ResourceLimits, UnixBackend};
     use aer_protocol::{Isolation, Limits, Network, OperatorPolicy, Request, Requirements};
     use aer_runtime::{
-        CancellationToken, ExitReason, NotStarted, Outcome, Output, Receipt, Runtime, Termination,
+        CancellationToken, CleanupEvidence, ConfigStatus, ExitReason, MetricObservation,
+        NotStarted, Outcome, Output, Receipt, Runtime, Termination,
     };
 
     const MIB: u64 = 1024 * 1024;
@@ -133,6 +134,18 @@ mod linux {
                 Outcome::Terminated(Termination::Exited(ExitReason::Code(expected_code))),
                 "tasks={tasks}: {receipt:?}"
             );
+            assert_eq!(receipt.cleanup(), CleanupEvidence::Confirmed);
+            assert_eq!(receipt.resources().config_status, ConfigStatus::Configured);
+            let metrics = receipt
+                .resources()
+                .observed
+                .metrics()
+                .expect("expected cgroup metrics on Linux");
+            assert_eq!(
+                metrics.pids_max_events.is_some_and(|n| n > 0),
+                tasks == 1,
+                "unexpected pids_max_events for tasks={tasks}: {metrics:?}"
+            );
             assert_eq!(count_aer_cgroups(parent)?, 0);
         }
         println!("PASS runtime pids.max: positive and negative fork control");
@@ -150,13 +163,29 @@ mod linux {
                 .map_err(io::Error::other)?;
             if memory_mib == 256 {
                 assert!(receipt.outcome().exited_zero(), "{receipt:?}");
+                let metrics = receipt
+                    .resources()
+                    .observed
+                    .metrics()
+                    .expect("expected cgroup metrics");
+                assert_eq!(metrics.memory_oom_kill_events, Some(0));
             } else {
                 assert_eq!(
                     receipt.outcome(),
                     Outcome::Terminated(Termination::Exited(ExitReason::Signal(libc::SIGKILL))),
                     "{receipt:?}"
                 );
+                let metrics = receipt
+                    .resources()
+                    .observed
+                    .metrics()
+                    .expect("expected cgroup metrics on OOM");
+                assert!(
+                    metrics.memory_oom_kill_events.is_some_and(|n| n > 0),
+                    "expected oom_kill counter > 0, got {metrics:?}"
+                );
             }
+            assert_eq!(receipt.cleanup(), CleanupEvidence::Confirmed);
             assert_eq!(count_aer_cgroups(parent)?, 0);
         }
         println!("PASS runtime memory.max: positive control and SIGKILL OOM enforcement");
@@ -173,6 +202,20 @@ mod linux {
                 .execute(req("probe", &["--fixture-cpu"], 10_000, 256), &token)
                 .map_err(io::Error::other)?;
             assert!(receipt.outcome().exited_zero(), "{receipt:?}");
+            assert_eq!(receipt.cleanup(), CleanupEvidence::Confirmed);
+            let metrics = receipt
+                .resources()
+                .observed
+                .metrics()
+                .expect("expected CPU cgroup metrics");
+            assert!(
+                metrics.cpu_usage_us.is_some_and(|u| u > 0),
+                "expected positive cpu_usage_us: {metrics:?}"
+            );
+            assert!(
+                metrics.cpu_throttled_periods.is_some_and(|n| n > 0),
+                "expected cpu throttling periods > 0: {metrics:?}"
+            );
             assert_eq!(count_aer_cgroups(parent)?, 0);
         }
         println!("PASS runtime cpu.max: bounded CPU execution and cleanup");
@@ -249,6 +292,9 @@ mod linux {
                 failed.outcome(),
                 Outcome::NotStarted(NotStarted::SpawnFailed)
             );
+            assert_eq!(failed.cleanup(), CleanupEvidence::NotApplicable);
+            assert_eq!(failed.resources().config_status, ConfigStatus::Configured);
+            assert_eq!(failed.resources().observed, MetricObservation::Unavailable);
             assert!(matches!(failed.output(), Output::Unavailable));
             assert_eq!(count_aer_cgroups(parent)?, 0);
 
@@ -256,6 +302,7 @@ mod linux {
                 .execute(req("good", &["--fixture-noop"], 10_000, 64), &token)
                 .map_err(io::Error::other)?;
             assert!(ok.outcome().exited_zero(), "{ok:?}");
+            assert_eq!(ok.cleanup(), CleanupEvidence::Confirmed);
             assert_eq!(count_aer_cgroups(parent)?, 0);
         }
         println!("PASS runtime spawn failure: empty cgroup removed and backend reusable");

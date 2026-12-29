@@ -22,18 +22,22 @@ type NativeChild = Child;
 
 #[cfg(target_os = "macos")]
 mod darwin;
+#[cfg(all(target_os = "macos", test))]
+use darwin::launch;
 #[cfg(target_os = "macos")]
-use darwin::{NativeChild, launch};
+use darwin::{DarwinLaunch, NativeChild, launch_with_hook};
 
 use aer_protocol::ValidatedRequest;
 use aer_runtime::{
-    BackendReport, CaptureBuffer, Cleanup, ExecutionControl, ExitReason, NotStarted, Output,
-    Stream, Termination,
+    BackendOutcome, BackendReport, CaptureBuffer, Cleanup, ExecutionControl, ExitReason,
+    NotStarted, Output, ResourceEvidence, Stream, Termination,
 };
+#[cfg(target_os = "linux")]
+use aer_runtime::{ConfiguredResourceLimits, MetricObservation, ObservedResourceMetrics};
 
 use crate::config::ApprovedProgram;
 #[cfg(target_os = "linux")]
-use crate::config::ResourceGroupConfig;
+use crate::config::{ResourceGroupConfig, to_configured_limits};
 
 const POLL: Duration = Duration::from_millis(2);
 const GRACE: Duration = Duration::from_secs(2);
@@ -159,6 +163,55 @@ fn descriptor_boundary() -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+enum LinuxLaunch {
+    Spawned(NativeChild),
+    Stopped(NotStarted),
+    Failed(io::Error),
+}
+
+#[cfg(target_os = "linux")]
+fn launch_linux_with_hooks(
+    program: &ApprovedProgram,
+    request: &ValidatedRequest,
+    cgroup: Option<aer_linux_resources::Attachment>,
+    control: &ExecutionControl<'_>,
+    hooks: &UnixHooks<'_>,
+) -> LinuxLaunch {
+    let image = match Image::new(program, request, cgroup) {
+        Ok(image) => image,
+        Err(error) => return LinuxLaunch::Failed(error),
+    };
+    let mut command = Command::new(OsStr::from_bytes(program.executable().as_bytes()));
+    command
+        .current_dir(program.cwd())
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let boundary = hooks.descriptor_boundary;
+    let attach_hook = hooks.attach_cgroup;
+    // SAFETY: all exec data was allocated before fork. enter performs only
+    // async-signal-safe system calls and reads owned immutable memory.
+    unsafe { command.pre_exec(move || image.enter(boundary, attach_hook)) };
+
+    // Recheck cancellation and deadline after cgroup/image preparation and
+    // immediately before fork/exec.
+    (hooks.before_spawn)(control);
+    if let Some(intent) = stop(control) {
+        let reason = if intent == Termination::Cancelled {
+            NotStarted::Cancelled
+        } else {
+            NotStarted::DeadlineElapsed
+        };
+        return LinuxLaunch::Stopped(reason);
+    }
+    match command.spawn() {
+        Ok(child) => LinuxLaunch::Spawned(child),
+        Err(error) => LinuxLaunch::Failed(error),
+    }
+}
+
+#[cfg(all(target_os = "linux", test))]
 fn launch(
     program: &ApprovedProgram,
     request: &ValidatedRequest,
@@ -167,7 +220,7 @@ fn launch(
     launch_with_hooks(program, request, cgroup, descriptor_boundary, attach_cgroup)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn launch_with_hooks(
     program: &ApprovedProgram,
     request: &ValidatedRequest,
@@ -189,14 +242,14 @@ fn launch_with_hooks(
     command.spawn()
 }
 
-fn nonblocking(fd: &impl AsRawFd) -> io::Result<()> {
+fn nonblocking_fd(fd: libc::c_int) -> io::Result<()> {
     // SAFETY: borrowed fd is live; F_GETFL takes no third argument.
-    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags == -1 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: F_SETFL receives an integer flag word for the same live fd.
-    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -209,8 +262,8 @@ struct Pipe<R> {
 }
 
 impl<R: Read + AsRawFd> Pipe<R> {
-    fn new(reader: R) -> io::Result<Self> {
-        nonblocking(&reader)?;
+    fn new_with(reader: R, set_nonblocking: fn(libc::c_int) -> io::Result<()>) -> io::Result<Self> {
+        set_nonblocking(reader.as_raw_fd())?;
         Ok(Self {
             reader,
             done: false,
@@ -430,47 +483,168 @@ enum Intent {
     Unknown,
 }
 
+/// Narrow private seam for deterministic failure injection across native
+/// pre-launch, pipe setup, signaling, reaping, and cleanup paths.
+struct UnixHooks<'a> {
+    before_spawn: &'a dyn Fn(&ExecutionControl<'_>),
+    set_nonblocking: fn(libc::c_int) -> io::Result<()>,
+    signal_group: fn(&Root) -> io::Result<()>,
+    reap_root: fn(&mut Root) -> io::Result<Option<ExitStatus>>,
+    cleanup_grace: Duration,
+    #[cfg(target_os = "linux")]
+    descriptor_boundary: fn() -> io::Result<()>,
+    #[cfg(target_os = "linux")]
+    attach_cgroup: fn(Option<&aer_linux_resources::Attachment>) -> io::Result<()>,
+}
+
+fn noop_before_spawn(_: &ExecutionControl<'_>) {}
+
+fn default_hooks() -> UnixHooks<'static> {
+    UnixHooks {
+        before_spawn: &noop_before_spawn,
+        set_nonblocking: nonblocking_fd,
+        signal_group: Root::signal_group,
+        reap_root: Root::reap,
+        cleanup_grace: GRACE,
+        #[cfg(target_os = "linux")]
+        descriptor_boundary,
+        #[cfg(target_os = "linux")]
+        attach_cgroup,
+    }
+}
+
 #[cfg(target_os = "linux")]
-struct ResourceScope(Option<aer_linux_resources::Group>);
+struct ResourceScope {
+    group: Option<aer_linux_resources::Group>,
+    limits: Option<ConfiguredResourceLimits>,
+}
+
+#[cfg(target_os = "linux")]
+enum PrepareFailure {
+    Recoverable(ResourceEvidence),
+    Unresolved(ResourceEvidence),
+}
 
 #[cfg(target_os = "linux")]
 impl ResourceScope {
+    fn none() -> Self {
+        Self {
+            group: None,
+            limits: None,
+        }
+    }
+
     fn prepare(
         config: Option<&ResourceGroupConfig>,
-    ) -> Result<(Self, Option<aer_linux_resources::Attachment>), bool> {
+    ) -> Result<(Self, Option<aer_linux_resources::Attachment>), PrepareFailure> {
         let Some(config) = config else {
-            return Ok((Self(None), None));
+            return Ok((Self::none(), None));
         };
-        let Ok(mut group) = aer_linux_resources::Group::create(&config.parent, config.limits)
-        else {
-            return Err(true);
+        let limits = to_configured_limits(config);
+        let mut group = match aer_linux_resources::Group::create(&config.parent, config.limits) {
+            Ok(group) => group,
+            Err(error) => {
+                let evidence = ResourceEvidence::configuration_failed(limits);
+                return Err(if error.is_cleanup_unresolved() {
+                    PrepareFailure::Unresolved(evidence)
+                } else {
+                    PrepareFailure::Recoverable(evidence)
+                });
+            }
         };
-        let Ok(attachment) = group.prepare_attachment() else {
-            let reusable = group.remove().is_ok();
-            return Err(reusable);
+        let attachment = match group.prepare_attachment() {
+            Ok(attachment) => attachment,
+            Err(_) => {
+                let evidence = ResourceEvidence::configured(limits, MetricObservation::Unavailable);
+                return Err(if group.remove().is_ok() {
+                    PrepareFailure::Recoverable(evidence)
+                } else {
+                    PrepareFailure::Unresolved(evidence)
+                });
+            }
         };
-        Ok((Self(Some(group)), Some(attachment)))
+        Ok((
+            Self {
+                group: Some(group),
+                limits: Some(limits),
+            },
+            Some(attachment),
+        ))
+    }
+
+    fn evidence(&self, observed: MetricObservation) -> ResourceEvidence {
+        match self.limits {
+            Some(limits) => ResourceEvidence::configured(limits, observed),
+            None => ResourceEvidence::not_requested(),
+        }
     }
 
     fn kill_members(&self) -> bool {
-        self.0.as_ref().is_none_or(|g| g.kill_members().is_ok())
+        self.group.as_ref().is_none_or(|g| g.kill_members().is_ok())
     }
 
     fn is_empty(&self) -> bool {
-        self.0
+        self.group
             .as_ref()
             .is_none_or(|g| matches!(g.populated(), Ok(false)))
     }
 
-    fn cleanup_after_spawn_failure(self) -> bool {
-        let Some(group) = self.0 else {
-            return true;
+    fn read_metrics(&self) -> MetricObservation {
+        let Some(group) = &self.group else {
+            return MetricObservation::Unavailable;
         };
-        matches!(group.wait_empty(GRACE), Ok(true)) && group.remove().is_ok()
+        let raw = group.read_metrics();
+        if !raw.has_any() {
+            return MetricObservation::Unavailable;
+        }
+        let metrics = ObservedResourceMetrics {
+            cpu_usage_us: raw.cpu_usage_us,
+            cpu_throttled_periods: raw.cpu_throttled_periods,
+            cpu_throttled_us: raw.cpu_throttled_us,
+            memory_peak_bytes: raw.memory_peak_bytes,
+            memory_max_events: raw.memory_max_events,
+            memory_oom_events: raw.memory_oom_events,
+            memory_oom_kill_events: raw.memory_oom_kill_events,
+            pids_max_events: raw.pids_max_events,
+        };
+        if raw.has_core_counters() {
+            MetricObservation::Complete(metrics)
+        } else {
+            MetricObservation::Partial(metrics)
+        }
+    }
+
+    /// Dispose of a prepared but never-launched cgroup cleanly.
+    fn dispose_unused(self) -> (ResourceEvidence, bool) {
+        let evidence = self.evidence(MetricObservation::Unavailable);
+        let Some(group) = self.group else {
+            return (evidence, true);
+        };
+        (evidence, group.remove().is_ok())
+    }
+
+    /// Clean up after a failed launch attempt. Returns `(evidence, clean)`.
+    /// If the group was not empty or could not be removed cleanly, returns
+    /// `clean = false` so the caller emits `Indeterminate` and quarantines.
+    fn cleanup_after_spawn_failure(self, grace: Duration) -> (ResourceEvidence, bool) {
+        let evidence = self.evidence(MetricObservation::Unavailable);
+        let Some(group) = self.group else {
+            return (evidence, true);
+        };
+        if matches!(group.wait_empty(grace), Ok(true)) {
+            return (evidence, group.remove().is_ok());
+        }
+        // Exceptional case: a forked child remained attached after spawn error.
+        // Best-effort kill and removal, but never claim known non-execution.
+        let _ = group.kill_members();
+        if matches!(group.wait_empty(grace), Ok(true)) {
+            let _ = group.remove();
+        }
+        (evidence, false)
     }
 
     fn finalize(self, empty_observed: bool) -> bool {
-        let Some(group) = self.0 else {
+        let Some(group) = self.group else {
             return true;
         };
         empty_observed && group.remove().is_ok()
@@ -482,6 +656,10 @@ struct ResourceScope;
 
 #[cfg(target_os = "macos")]
 impl ResourceScope {
+    fn evidence(&self) -> ResourceEvidence {
+        ResourceEvidence::not_requested()
+    }
+
     fn kill_members(&self) -> bool {
         true
     }
@@ -501,9 +679,27 @@ pub(crate) fn execute(
     resource_group: Option<&ResourceGroupConfig>,
     request: &ValidatedRequest,
     control: &ExecutionControl<'_>,
-) -> (BackendReport, bool) {
+) -> (BackendOutcome, bool) {
+    execute_linux_with_hooks(program, resource_group, request, control, &default_hooks())
+}
+
+#[cfg(target_os = "linux")]
+fn execute_linux_with_hooks(
+    program: &ApprovedProgram,
+    resource_group: Option<&ResourceGroupConfig>,
+    request: &ValidatedRequest,
+    control: &ExecutionControl<'_>,
+    hooks: &UnixHooks<'_>,
+) -> (BackendOutcome, bool) {
+    let requested = resource_group.map(to_configured_limits);
     let Ok(capture) = CaptureBuffer::new(request.limits().output_bytes) else {
-        return (BackendReport::NotStarted(NotStarted::SpawnFailed), true);
+        return (
+            BackendOutcome {
+                report: BackendReport::NotStarted(NotStarted::SpawnFailed),
+                resources: ResourceEvidence::requested_not_started(requested),
+            },
+            true,
+        );
     };
     if let Some(intent) = stop(control) {
         let reason = if intent == Termination::Cancelled {
@@ -511,27 +707,111 @@ pub(crate) fn execute(
         } else {
             NotStarted::DeadlineElapsed
         };
-        return (BackendReport::NotStarted(reason), true);
+        return (
+            BackendOutcome {
+                report: BackendReport::NotStarted(reason),
+                resources: ResourceEvidence::requested_not_started(requested),
+            },
+            true,
+        );
     }
     let (scope, attachment) = match ResourceScope::prepare(resource_group) {
         Ok(prepared) => prepared,
-        Err(reusable) => return (BackendReport::NotStarted(NotStarted::SpawnFailed), reusable),
-    };
-    let child = match launch(program, request, attachment) {
-        Ok(child) => child,
-        Err(_) => {
-            if scope.cleanup_after_spawn_failure() {
-                return (BackendReport::NotStarted(NotStarted::SpawnFailed), true);
-            }
+        Err(PrepareFailure::Recoverable(resources)) => {
             return (
-                BackendReport::Indeterminate {
-                    output: Output::Unavailable,
+                BackendOutcome {
+                    report: BackendReport::NotStarted(NotStarted::SpawnFailed),
+                    resources,
+                },
+                true,
+            );
+        }
+        Err(PrepareFailure::Unresolved(resources)) => {
+            return (
+                BackendOutcome {
+                    report: BackendReport::Indeterminate {
+                        output: Output::Unavailable,
+                    },
+                    resources,
                 },
                 false,
             );
         }
     };
-    supervise(child, scope, capture, control)
+    // Recheck control after resource preparation before building launch state.
+    if let Some(intent) = stop(control) {
+        drop(attachment);
+        let (resources, disposed) = scope.dispose_unused();
+        if disposed {
+            let reason = if intent == Termination::Cancelled {
+                NotStarted::Cancelled
+            } else {
+                NotStarted::DeadlineElapsed
+            };
+            return (
+                BackendOutcome {
+                    report: BackendReport::NotStarted(reason),
+                    resources,
+                },
+                true,
+            );
+        }
+        return (
+            BackendOutcome {
+                report: BackendReport::Indeterminate {
+                    output: Output::Unavailable,
+                },
+                resources,
+            },
+            false,
+        );
+    }
+    let child = match launch_linux_with_hooks(program, request, attachment, control, hooks) {
+        LinuxLaunch::Spawned(child) => child,
+        LinuxLaunch::Stopped(reason) => {
+            let (resources, disposed) = scope.dispose_unused();
+            if disposed {
+                return (
+                    BackendOutcome {
+                        report: BackendReport::NotStarted(reason),
+                        resources,
+                    },
+                    true,
+                );
+            }
+            return (
+                BackendOutcome {
+                    report: BackendReport::Indeterminate {
+                        output: Output::Unavailable,
+                    },
+                    resources,
+                },
+                false,
+            );
+        }
+        LinuxLaunch::Failed(_) => {
+            let (resources, clean) = scope.cleanup_after_spawn_failure(hooks.cleanup_grace);
+            if clean {
+                return (
+                    BackendOutcome {
+                        report: BackendReport::NotStarted(NotStarted::SpawnFailed),
+                        resources,
+                    },
+                    true,
+                );
+            }
+            return (
+                BackendOutcome {
+                    report: BackendReport::Indeterminate {
+                        output: Output::Unavailable,
+                    },
+                    resources,
+                },
+                false,
+            );
+        }
+    };
+    supervise(child, scope, capture, control, hooks)
 }
 
 #[cfg(target_os = "macos")]
@@ -539,9 +819,25 @@ pub(crate) fn execute(
     program: &ApprovedProgram,
     request: &ValidatedRequest,
     control: &ExecutionControl<'_>,
-) -> (BackendReport, bool) {
+) -> (BackendOutcome, bool) {
+    execute_darwin_with_hooks(program, request, control, &default_hooks())
+}
+
+#[cfg(target_os = "macos")]
+fn execute_darwin_with_hooks(
+    program: &ApprovedProgram,
+    request: &ValidatedRequest,
+    control: &ExecutionControl<'_>,
+    hooks: &UnixHooks<'_>,
+) -> (BackendOutcome, bool) {
     let Ok(capture) = CaptureBuffer::new(request.limits().output_bytes) else {
-        return (BackendReport::NotStarted(NotStarted::SpawnFailed), true);
+        return (
+            BackendOutcome {
+                report: BackendReport::NotStarted(NotStarted::SpawnFailed),
+                resources: ResourceEvidence::not_requested(),
+            },
+            true,
+        );
     };
     if let Some(intent) = stop(control) {
         let reason = if intent == Termination::Cancelled {
@@ -549,12 +845,87 @@ pub(crate) fn execute(
         } else {
             NotStarted::DeadlineElapsed
         };
-        return (BackendReport::NotStarted(reason), true);
+        return (
+            BackendOutcome {
+                report: BackendReport::NotStarted(reason),
+                resources: ResourceEvidence::not_requested(),
+            },
+            true,
+        );
     }
-    let Ok(child) = launch(program, request) else {
-        return (BackendReport::NotStarted(NotStarted::SpawnFailed), true);
+    let child = match launch_with_hook(program, request, control, hooks.before_spawn) {
+        DarwinLaunch::Spawned(child) => child,
+        DarwinLaunch::Stopped(reason) => {
+            return (
+                BackendOutcome {
+                    report: BackendReport::NotStarted(reason),
+                    resources: ResourceEvidence::not_requested(),
+                },
+                true,
+            );
+        }
+        DarwinLaunch::Failed => {
+            return (
+                BackendOutcome {
+                    report: BackendReport::NotStarted(NotStarted::SpawnFailed),
+                    resources: ResourceEvidence::not_requested(),
+                },
+                true,
+            );
+        }
     };
-    supervise(child, ResourceScope, capture, control)
+    supervise(child, ResourceScope, capture, control, hooks)
+}
+
+/// Bounded exceptional cleanup when supervision cannot even begin (for
+/// example, nonblocking pipe configuration failed after spawn). Always
+/// returns `Indeterminate` and quarantines the backend.
+fn exceptional_cleanup(
+    root: &mut Root,
+    scope: ResourceScope,
+    hooks: &UnixHooks<'_>,
+) -> (BackendOutcome, bool) {
+    let _ = (hooks.signal_group)(root);
+    let _ = scope.kill_members();
+    let until = Instant::now() + hooks.cleanup_grace;
+    let mut reaped = false;
+    let mut reap_failed = false;
+    let mut cgroup_empty;
+    loop {
+        if !reaped && !reap_failed {
+            match (hooks.reap_root)(root) {
+                Ok(Some(_)) => reaped = true,
+                Ok(None) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => reap_failed = true,
+            }
+        }
+        cgroup_empty = scope.is_empty();
+        if (reaped || reap_failed) && cgroup_empty {
+            break;
+        }
+        if Instant::now() >= until {
+            break;
+        }
+        let remaining = until.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            thread::sleep(POLL.min(remaining));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let resources = scope.evidence(scope.read_metrics());
+    #[cfg(target_os = "macos")]
+    let resources = scope.evidence();
+    let _ = scope.finalize(cgroup_empty);
+    (
+        BackendOutcome {
+            report: BackendReport::Indeterminate {
+                output: Output::Unavailable,
+            },
+            resources,
+        },
+        false,
+    )
 }
 
 fn supervise(
@@ -562,20 +933,20 @@ fn supervise(
     scope: ResourceScope,
     mut capture: CaptureBuffer,
     control: &ExecutionControl<'_>,
-) -> (BackendReport, bool) {
+    hooks: &UnixHooks<'_>,
+) -> (BackendOutcome, bool) {
     let mut root = Root::new(child);
     let child = root.child.as_mut().expect("fresh owned root");
-    let stdout = child.stdout.take().and_then(|pipe| Pipe::new(pipe).ok());
-    let stderr = child.stderr.take().and_then(|pipe| Pipe::new(pipe).ok());
+    let stdout = child
+        .stdout
+        .take()
+        .and_then(|pipe| Pipe::new_with(pipe, hooks.set_nonblocking).ok());
+    let stderr = child
+        .stderr
+        .take()
+        .and_then(|pipe| Pipe::new_with(pipe, hooks.set_nonblocking).ok());
     let (Some(mut stdout), Some(mut stderr)) = (stdout, stderr) else {
-        // Root's drop and cgroup kill own cleanup; never report success.
-        let _ = scope.kill_members();
-        return (
-            BackendReport::Indeterminate {
-                output: Output::Unavailable,
-            },
-            false,
-        );
+        return exceptional_cleanup(&mut root, scope, hooks);
     };
     let intent = loop {
         let progressed =
@@ -593,27 +964,33 @@ fn supervise(
         }
     };
 
-    let may_verify_cleanup = root.signal_group().is_ok();
+    let may_verify_cleanup = (hooks.signal_group)(&root).is_ok();
     let cgroup_killed = scope.kill_members();
-    let until = Instant::now() + GRACE;
+    let until = Instant::now() + hooks.cleanup_grace;
     let mut status = None;
+    let mut reap_failed = false;
     let mut absent = false;
     let mut cgroup_empty = false;
     loop {
         let progressed =
             stdout.drain(Stream::Stdout, &mut capture) | stderr.drain(Stream::Stderr, &mut capture);
-        if status.is_none() {
-            match root.reap() {
+        if status.is_none() && !reap_failed {
+            match (hooks.reap_root)(&mut root) {
                 Ok(observed) => status = observed,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => break,
+                Err(_) => reap_failed = true,
             }
         }
         if status.is_some() {
             absent = root.group_absent();
+        }
+        if status.is_some() || reap_failed {
             cgroup_empty = scope.is_empty();
         }
         if absent && cgroup_empty && stdout.done && stderr.done {
+            break;
+        }
+        if reap_failed && cgroup_empty && stdout.done && stderr.done {
             break;
         }
         if Instant::now() >= until {
@@ -624,6 +1001,10 @@ fn supervise(
             wait_for_pipes(&stdout, &stderr, POLL.min(remaining));
         }
     }
+    #[cfg(target_os = "linux")]
+    let resources = scope.evidence(scope.read_metrics());
+    #[cfg(target_os = "macos")]
+    let resources = scope.evidence();
     let cgroup_removed = scope.finalize(cgroup_empty);
     let output = Output::Captured(capture.finish(stdout.eof && stderr.eof));
     // EPERM on Darwin never bypasses either of these independent checks.
@@ -646,7 +1027,10 @@ fn supervise(
         },
         None => BackendReport::Indeterminate { output },
     };
-    (report, confirmed && termination.is_some())
+    (
+        BackendOutcome { report, resources },
+        confirmed && termination.is_some(),
+    )
 }
 
 #[cfg(test)]
@@ -810,5 +1194,320 @@ mod tests {
             .expect("observed root must be waitable");
         assert_eq!(status.code(), Some(0));
         assert!(root.group_absent(), "group must be absent after reaping");
+        // Dropping Root after explicit reap must not attempt duplicate cleanup.
+        drop(root);
+    }
+
+    #[test]
+    fn cancellation_and_deadline_after_prep_before_spawn_stay_reusable() {
+        let config = UnixBackend::new(
+            "fixture".into(),
+            std::env::current_exe().unwrap(),
+            std::env::current_dir().unwrap(),
+            vec![],
+        )
+        .unwrap();
+        let request = Request {
+            program: "fixture".into(),
+            args: vec!["--list".into()],
+            requirements: Requirements::default(),
+            limits: Limits::default(),
+        }
+        .validate()
+        .unwrap();
+
+        // Cancellation after preparation but before OS spawn.
+        let token = aer_runtime::CancellationToken::default();
+        let cancel_on_prep = |_: &ExecutionControl<'_>| token.cancel();
+        let control = ExecutionControl::new(Instant::now() + Duration::from_secs(5), &token);
+        let hooks = UnixHooks {
+            before_spawn: &cancel_on_prep,
+            ..default_hooks()
+        };
+        #[cfg(target_os = "linux")]
+        let (outcome, reusable) = execute_linux_with_hooks(
+            config.program("fixture").unwrap(),
+            None,
+            &request,
+            &control,
+            &hooks,
+        );
+        #[cfg(target_os = "macos")]
+        let (outcome, reusable) = execute_darwin_with_hooks(
+            config.program("fixture").unwrap(),
+            &request,
+            &control,
+            &hooks,
+        );
+        assert!(reusable);
+        assert!(matches!(
+            outcome.report,
+            BackendReport::NotStarted(NotStarted::Cancelled)
+        ));
+        assert_eq!(
+            outcome.resources.config_status,
+            aer_runtime::ConfigStatus::NotRequested
+        );
+        assert_eq!(
+            outcome.resources.observed,
+            aer_runtime::MetricObservation::Unavailable
+        );
+
+        // Deadline expiration after preparation but before OS spawn.
+        let live = aer_runtime::CancellationToken::default();
+        let expire_on_prep = |ctrl: &ExecutionControl<'_>| {
+            while !ctrl.deadline_elapsed() {
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let control = ExecutionControl::new(Instant::now() + Duration::from_millis(15), &live);
+        let hooks = UnixHooks {
+            before_spawn: &expire_on_prep,
+            ..default_hooks()
+        };
+        #[cfg(target_os = "linux")]
+        let (outcome, reusable) = execute_linux_with_hooks(
+            config.program("fixture").unwrap(),
+            None,
+            &request,
+            &control,
+            &hooks,
+        );
+        #[cfg(target_os = "macos")]
+        let (outcome, reusable) = execute_darwin_with_hooks(
+            config.program("fixture").unwrap(),
+            &request,
+            &control,
+            &hooks,
+        );
+        assert!(reusable);
+        assert!(matches!(
+            outcome.report,
+            BackendReport::NotStarted(NotStarted::DeadlineElapsed)
+        ));
+    }
+
+    #[test]
+    fn pipe_nonblocking_failure_runs_exceptional_cleanup_and_quarantines() {
+        fn fail_nonblocking(_: libc::c_int) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::EINVAL))
+        }
+
+        let config = UnixBackend::new(
+            "fixture".into(),
+            std::env::current_exe().unwrap(),
+            std::env::current_dir().unwrap(),
+            vec![],
+        )
+        .unwrap();
+        let request = Request {
+            program: "fixture".into(),
+            args: vec!["--list".into()],
+            requirements: Requirements::default(),
+            limits: Limits::default(),
+        }
+        .validate()
+        .unwrap();
+        let token = aer_runtime::CancellationToken::default();
+        let control = ExecutionControl::new(Instant::now() + Duration::from_secs(5), &token);
+        let hooks = UnixHooks {
+            set_nonblocking: fail_nonblocking,
+            ..default_hooks()
+        };
+        #[cfg(target_os = "linux")]
+        let (outcome, reusable) = execute_linux_with_hooks(
+            config.program("fixture").unwrap(),
+            None,
+            &request,
+            &control,
+            &hooks,
+        );
+        #[cfg(target_os = "macos")]
+        let (outcome, reusable) = execute_darwin_with_hooks(
+            config.program("fixture").unwrap(),
+            &request,
+            &control,
+            &hooks,
+        );
+        assert!(!reusable);
+        assert!(matches!(
+            outcome.report,
+            BackendReport::Indeterminate {
+                output: Output::Unavailable
+            }
+        ));
+    }
+
+    #[test]
+    fn interrupted_reap_retries_and_confirms_cleanup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static INJECTED: AtomicUsize = AtomicUsize::new(0);
+        INJECTED.store(0, Ordering::SeqCst);
+
+        fn flaky_reap(root: &mut Root) -> io::Result<Option<ExitStatus>> {
+            if INJECTED.fetch_add(1, Ordering::SeqCst) < 2 {
+                return Err(io::Error::from_raw_os_error(libc::EINTR));
+            }
+            root.reap()
+        }
+
+        let config = UnixBackend::new(
+            "fixture".into(),
+            std::env::current_exe().unwrap(),
+            std::env::current_dir().unwrap(),
+            vec![],
+        )
+        .unwrap();
+        let request = Request {
+            program: "fixture".into(),
+            args: vec!["--list".into()],
+            requirements: Requirements::default(),
+            limits: Limits::default(),
+        }
+        .validate()
+        .unwrap();
+        let token = aer_runtime::CancellationToken::default();
+        let control = ExecutionControl::new(Instant::now() + Duration::from_secs(5), &token);
+        let hooks = UnixHooks {
+            reap_root: flaky_reap,
+            ..default_hooks()
+        };
+        #[cfg(target_os = "linux")]
+        let (outcome, reusable) = execute_linux_with_hooks(
+            config.program("fixture").unwrap(),
+            None,
+            &request,
+            &control,
+            &hooks,
+        );
+        #[cfg(target_os = "macos")]
+        let (outcome, reusable) = execute_darwin_with_hooks(
+            config.program("fixture").unwrap(),
+            &request,
+            &control,
+            &hooks,
+        );
+        assert!(reusable);
+        assert!(INJECTED.load(Ordering::SeqCst) >= 3);
+        assert!(matches!(
+            outcome.report,
+            BackendReport::Terminated {
+                termination: Termination::Exited(ExitReason::Code(0)),
+                cleanup: Cleanup::Confirmed,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn signal_group_and_reap_failures_unconfirm_cleanup_and_quarantine() {
+        fn fail_signal(_: &Root) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        }
+        fn fail_reap(_: &mut Root) -> io::Result<Option<ExitStatus>> {
+            Err(io::Error::from_raw_os_error(libc::ECHILD))
+        }
+
+        let config = UnixBackend::new(
+            "fixture".into(),
+            std::env::current_exe().unwrap(),
+            std::env::current_dir().unwrap(),
+            vec![],
+        )
+        .unwrap();
+        let request = Request {
+            program: "fixture".into(),
+            args: vec!["--list".into()],
+            requirements: Requirements::default(),
+            limits: Limits::default(),
+        }
+        .validate()
+        .unwrap();
+        let token = aer_runtime::CancellationToken::default();
+        let control = ExecutionControl::new(Instant::now() + Duration::from_secs(5), &token);
+
+        let signal_hooks = UnixHooks {
+            signal_group: fail_signal,
+            ..default_hooks()
+        };
+        #[cfg(target_os = "linux")]
+        let (outcome, reusable) = execute_linux_with_hooks(
+            config.program("fixture").unwrap(),
+            None,
+            &request,
+            &control,
+            &signal_hooks,
+        );
+        #[cfg(target_os = "macos")]
+        let (outcome, reusable) = execute_darwin_with_hooks(
+            config.program("fixture").unwrap(),
+            &request,
+            &control,
+            &signal_hooks,
+        );
+        assert!(!reusable);
+        assert!(matches!(
+            outcome.report,
+            BackendReport::Terminated {
+                cleanup: Cleanup::Unconfirmed,
+                ..
+            }
+        ));
+
+        let reap_hooks = UnixHooks {
+            reap_root: fail_reap,
+            cleanup_grace: Duration::from_millis(50),
+            ..default_hooks()
+        };
+        #[cfg(target_os = "linux")]
+        let (outcome, reusable) = execute_linux_with_hooks(
+            config.program("fixture").unwrap(),
+            None,
+            &request,
+            &control,
+            &reap_hooks,
+        );
+        #[cfg(target_os = "macos")]
+        let (outcome, reusable) = execute_darwin_with_hooks(
+            config.program("fixture").unwrap(),
+            &request,
+            &control,
+            &reap_hooks,
+        );
+        assert!(!reusable);
+        assert!(matches!(
+            outcome.report,
+            BackendReport::Indeterminate { .. }
+        ));
+
+        // Cleanup deadline expiration when reap never observes exit status.
+        fn never_reap(_: &mut Root) -> io::Result<Option<ExitStatus>> {
+            Ok(None)
+        }
+        let expiry_hooks = UnixHooks {
+            reap_root: never_reap,
+            cleanup_grace: Duration::from_millis(25),
+            ..default_hooks()
+        };
+        #[cfg(target_os = "linux")]
+        let (outcome, reusable) = execute_linux_with_hooks(
+            config.program("fixture").unwrap(),
+            None,
+            &request,
+            &control,
+            &expiry_hooks,
+        );
+        #[cfg(target_os = "macos")]
+        let (outcome, reusable) = execute_darwin_with_hooks(
+            config.program("fixture").unwrap(),
+            &request,
+            &control,
+            &expiry_hooks,
+        );
+        assert!(!reusable);
+        assert!(matches!(
+            outcome.report,
+            BackendReport::Indeterminate { .. }
+        ));
     }
 }

@@ -117,16 +117,21 @@ promptly without weakening cancellation or deadline checks.
 
 On Linux, operators may additionally attach an exclusively delegated
 cgroup v2 parent and `ResourceLimits` via `with_resource_group`. Each
-launch creates a fresh delegated leaf, attaches the forked child
+launch creates a fresh delegated leaf, rechecks cancellation/deadline
+after preparation and immediately before fork/exec (disposing of unused
+cgroups or quarantining if disposal fails), attaches the forked child
 pre-exec via async-signal-safe `cgroup.procs` write before
 `close_range` and `execve`, triggers `cgroup.kill` alongside group
-signaling during cleanup, verifies `populated=0`, and requires
-successful nonrecursive group removal before returning
-`Cleanup::Confirmed`. Any unconfirmed cleanup or failed group removal
-quarantines the backend. Capability declarations remain unchanged
-(`cooperative_process_group`, no sandbox claim) because a same-UID
-workload with access to cgroup control files remains outside the trust
-model. See docs/linux-resources.md.
+signaling during cleanup, reads cgroup counters before removal, verifies
+`populated=0`, and requires successful nonrecursive group removal before
+returning `Cleanup::Confirmed`. Pipe nonblocking setup failures after
+spawn execute bounded `exceptional_cleanup` and quarantine; `reap`
+errors do not skip cgroup removal while still failing closed. Darwin
+likewise rechecks cancellation/deadline immediately before `posix_spawn`
+and retries `waitpid` on `EINTR`. Capability declarations remain
+unchanged (`cooperative_process_group`, no sandbox claim) because a
+same-UID workload with access to cgroup control files remains outside
+the trust model. See docs/linux-resources.md.
 
 Run the same real file/socket inheritance positive and negative
 controls on Linux and macOS. The control forces ordinary fork/exec,
