@@ -785,6 +785,33 @@ pub fn remove_program(path: &Path, alias: &str) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Explicitly authorize a canonical workspace directory for read-only native
+/// operations (`aer_native`), independent of approved program allowlists.
+pub fn allow_native_workspace(path: &Path, workspace: &Path) -> Result<PathBuf, CliError> {
+    let mut config = OperatorConfig::load(path)?;
+    let canon = fs::canonicalize(workspace).map_err(|err| {
+        CliError::new(
+            ErrorCategory::BackendConfigInvalid,
+            format!(
+                "workspace directory {} does not exist or cannot be resolved: {err}",
+                workspace.display()
+            ),
+        )
+        .with_hint("Provide an existing directory path for `--path` / `--workspace`.")
+    })?;
+    if !canon.is_dir() {
+        return Err(CliError::new(
+            ErrorCategory::BackendConfigInvalid,
+            format!("workspace path {} is not a directory", workspace.display()),
+        ));
+    }
+    if !config.native_workspaces.contains(&canon) {
+        config.native_workspaces.push(canon.clone());
+        config.save(path)?;
+    }
+    Ok(canon)
+}
+
 /// Parse a human-friendly environment entry `KEY=VALUE`.
 pub fn parse_env_pair(raw: &str) -> Result<(String, String), CliError> {
     let Some((key, value)) = raw.split_once('=') else {

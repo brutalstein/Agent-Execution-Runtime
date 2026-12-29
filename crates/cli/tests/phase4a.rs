@@ -108,6 +108,7 @@ fn antigravity_integration_user_project_backup_preservation_and_claude_rollback(
         dry_run: true,
         force: false,
         with_hook: false,
+        with_rules: false,
         home_override: Some(home.clone()),
         project_dir: Some(project.clone()),
         aer_exe_override: Some(fake_exe.clone()),
@@ -163,6 +164,7 @@ fn antigravity_integration_user_project_backup_preservation_and_claude_rollback(
         dry_run: false,
         force: false,
         with_hook: false,
+        with_rules: false,
         home_override: Some(home.clone()),
         project_dir: Some(project.clone()),
         aer_exe_override: Some(fake_exe.clone()),
@@ -192,6 +194,7 @@ fn antigravity_integration_user_project_backup_preservation_and_claude_rollback(
         dry_run: false,
         force: false,
         with_hook: true,
+        with_rules: false,
         home_override: Some(home.clone()),
         project_dir: Some(project.clone()),
         aer_exe_override: Some(fake_exe),
@@ -635,6 +638,7 @@ fn randomized_filesystem_mutations_never_produce_stale_cache_results() {
             files_only: false,
             max_matches: 100,
             extensions: vec![],
+            context_lines: 0,
         };
         let sc = execute_native_op(
             &search_op,

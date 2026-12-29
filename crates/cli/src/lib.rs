@@ -29,8 +29,8 @@ use serde::Serialize;
 use crate::{
     args::{Command, help_text, parse_args},
     config::{
-        OperatorConfig, approve_program_with_workspaces, init_config, remove_program,
-        resolve_config_path,
+        OperatorConfig, allow_native_workspace, approve_program_with_workspaces, init_config,
+        remove_program, resolve_config_path,
     },
     diagnostics::run_doctor,
     engine::{execute_request_with_cwd, plan_request_with_cwd},
@@ -158,9 +158,14 @@ fn execute_command(
         Command::Init {
             trusted_local,
             force,
+            workspaces,
         } => {
             let resolved = resolve_config_path(parsed.config.as_deref())?;
             let _cfg = init_config(&resolved.path, trusted_local, force)?;
+            let mut allowed_ws = Vec::new();
+            for ws in &workspaces {
+                allowed_ws.push(allow_native_workspace(&resolved.path, ws)?);
+            }
             match format {
                 OutputFormat::Json => print_json(&JsonSimpleOk {
                     schema_version: CLI_SCHEMA_VERSION,
@@ -186,10 +191,50 @@ fn execute_command(
                             "Mode: default-deny (no execution authorized until policy is granted)."
                         );
                     }
+                    for ws in &allowed_ws {
+                        println!("Authorized native workspace: {}", ws.display());
+                    }
                     println!("Next steps:");
                     println!("  1. Inspect status:  aer doctor");
                     println!("  2. Approve a tool:  aer approve <alias> --exe <path> --cwd <dir>");
                     println!("  3. Run a command:   aer run -- <alias> [args...]");
+                }
+            }
+            Ok(0)
+        }
+        Command::WorkspaceAllow { path } => {
+            let resolved = resolve_config_path(parsed.config.as_deref())?;
+            let canon = allow_native_workspace(&resolved.path, &path)?;
+            match format {
+                OutputFormat::Json => print_json(&JsonSimpleOk {
+                    schema_version: CLI_SCHEMA_VERSION,
+                    ok: true,
+                    message: "authorized native workspace".into(),
+                    path: Some(canon.display().to_string()),
+                })?,
+                OutputFormat::Text => {
+                    println!("Authorized native workspace: {}", canon.display());
+                }
+            }
+            Ok(0)
+        }
+        Command::WorkspaceList => {
+            let resolved = resolve_config_path(parsed.config.as_deref())?;
+            let cfg = OperatorConfig::load(&resolved.path)?;
+            match format {
+                OutputFormat::Json => print_json(&serde_json::json!({
+                    "schema_version": CLI_SCHEMA_VERSION,
+                    "ok": true,
+                    "native_workspaces": cfg.native_workspaces,
+                }))?,
+                OutputFormat::Text => {
+                    if cfg.native_workspaces.is_empty() {
+                        println!("No explicit native workspaces configured.");
+                    } else {
+                        for ws in &cfg.native_workspaces {
+                            println!("{}", ws.display());
+                        }
+                    }
                 }
             }
             Ok(0)
@@ -421,6 +466,7 @@ fn execute_command(
             dry_run,
             force,
             with_hook,
+            with_rules,
             home,
             project,
         } => {
@@ -429,6 +475,7 @@ fn execute_command(
                 dry_run,
                 force,
                 with_hook,
+                with_rules,
                 home_override: home,
                 project_dir: project,
                 aer_exe_override: None,
@@ -474,6 +521,7 @@ fn execute_command(
                 dry_run,
                 force,
                 with_hook: false,
+                with_rules: false,
                 home_override: home,
                 project_dir: project,
                 aer_exe_override: None,

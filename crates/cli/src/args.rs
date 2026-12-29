@@ -28,7 +28,12 @@ pub enum Command {
     Init {
         trusted_local: bool,
         force: bool,
+        workspaces: Vec<PathBuf>,
     },
+    WorkspaceAllow {
+        path: PathBuf,
+    },
+    WorkspaceList,
     ConfigPath,
     ConfigShow,
     Approve {
@@ -75,6 +80,7 @@ pub enum Command {
         dry_run: bool,
         force: bool,
         with_hook: bool,
+        with_rules: bool,
         home: Option<PathBuf>,
         project: Option<PathBuf>,
     },
@@ -180,6 +186,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
         "init" => {
             let mut trusted_local = false;
             let mut force = false;
+            let mut workspaces = Vec::new();
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -192,6 +199,9 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
                     }
                     "--trusted-local" => trusted_local = true,
                     "--force" => force = true,
+                    "--workspace" => {
+                        workspaces.push(PathBuf::from(next_value(rest, &mut i, "--workspace")?))
+                    }
                     "--config" => {
                         config = Some(PathBuf::from(next_value(rest, &mut i, "--config")?))
                     }
@@ -210,9 +220,11 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
                 command: Command::Init {
                     trusted_local,
                     force,
+                    workspaces,
                 },
             })
         }
+        "workspace" => parse_workspace(rest, config, format),
         "config" => parse_config_subcommand(rest, config, format),
         "approve" => parse_approve(rest, config, format),
         "programs" => parse_programs(rest, config, format),
@@ -708,6 +720,7 @@ fn parse_integrate(
     let mut dry_run = false;
     let mut force = false;
     let mut with_hook = false;
+    let mut with_rules = false;
     let mut home = None;
     let mut project = None;
     let mut i = 0;
@@ -727,6 +740,7 @@ fn parse_integrate(
             "--dry-run" => dry_run = true,
             "--force" => force = true,
             "--with-hook" if !remove => with_hook = true,
+            "--with-rules" if !remove => with_rules = true,
             "--home" => home = Some(PathBuf::from(next_value(rest, &mut i, "--home")?)),
             "--project" => project = Some(PathBuf::from(next_value(rest, &mut i, "--project")?)),
             arg if arg.starts_with('-') => {
@@ -780,11 +794,63 @@ fn parse_integrate(
                 dry_run,
                 force,
                 with_hook,
+                with_rules,
                 home,
                 project,
             }
         },
     })
+}
+
+fn parse_workspace(
+    rest: &[String],
+    mut config: Option<PathBuf>,
+    mut format: OutputFormat,
+) -> Result<ParsedCli, CliError> {
+    if rest.is_empty() {
+        return Err(CliError::usage(
+            "usage: aer workspace <allow --path <DIR> | list>",
+        ));
+    }
+    match rest[0].as_str() {
+        "list" => {
+            parse_common_only(&rest[1..], &mut config, &mut format, "workspace list")?;
+            Ok(ParsedCli {
+                config,
+                format,
+                command: Command::WorkspaceList,
+            })
+        }
+        "allow" => {
+            let mut path: Option<PathBuf> = None;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--path" => path = Some(PathBuf::from(next_value(rest, &mut i, "--path")?)),
+                    "--config" => {
+                        config = Some(PathBuf::from(next_value(rest, &mut i, "--config")?))
+                    }
+                    "--format" => format = parse_format(&next_value(rest, &mut i, "--format")?)?,
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown option `{other}` for `aer workspace allow`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let path = path
+                .ok_or_else(|| CliError::usage("`aer workspace allow` requires `--path <DIR>`"))?;
+            Ok(ParsedCli {
+                config,
+                format,
+                command: Command::WorkspaceAllow { path },
+            })
+        }
+        other => Err(CliError::usage(format!(
+            "unknown subcommand `{other}` for `aer workspace` (expected `allow` or `list`)"
+        ))),
+    }
 }
 
 fn parse_integrations_subcommand(

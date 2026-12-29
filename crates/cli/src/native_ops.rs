@@ -333,6 +333,10 @@ pub enum NativeOp {
         max_matches: usize,
         #[serde(default)]
         extensions: Vec<String>,
+        /// Optional surrounding context lines (0..=10) returned before/after each match
+        /// so agents can inspect matching code without a second `read_file` round-trip.
+        #[serde(default)]
+        context_lines: usize,
     },
     ReadFile {
         path: String,
@@ -386,6 +390,24 @@ pub enum NativeOp {
     RepoInspect {
         cwd: Option<String>,
     },
+    /// Compound repository overview: returns git branch/HEAD + file/byte totals +
+    /// extension breakdown + top-N largest files by line count in a single pass.
+    RepoOverview {
+        path: Option<String>,
+        cwd: Option<String>,
+        #[serde(default)]
+        extensions: Vec<String>,
+        #[serde(default = "default_true")]
+        respect_gitignore: bool,
+        #[serde(default)]
+        include_hidden: bool,
+        #[serde(default = "default_overview_top_n")]
+        top_n: usize,
+    },
+}
+
+fn default_overview_top_n() -> usize {
+    5
 }
 
 fn default_true() -> bool {
@@ -421,6 +443,7 @@ impl NativeOp {
             Self::LogQuery { .. } => ("log_query", true),
             Self::TextTransform { .. } => ("text_transform", true),
             Self::RepoInspect { .. } => ("repo_inspect", true),
+            Self::RepoOverview { .. } => ("repo_overview", true),
         };
         NativeOpCapabilities {
             name,
@@ -665,7 +688,8 @@ fn resolve_op_target(
         NativeOp::FindFiles { path, cwd, .. }
         | NativeOp::SearchText { path, cwd, .. }
         | NativeOp::CountLines { path, cwd, .. }
-        | NativeOp::LogQuery { path, cwd, .. } => {
+        | NativeOp::LogQuery { path, cwd, .. }
+        | NativeOp::RepoOverview { path, cwd, .. } => {
             let (p, ws) = guard.authorize_path(
                 cwd.as_deref().map(Path::new),
                 path.as_deref().map(Path::new),
@@ -680,15 +704,16 @@ fn resolve_op_target(
             let mut deps = Vec::new();
             if let Some(git_dir) = find_git_dir(&p, &ws) {
                 let head_path = git_dir.join("HEAD");
-                if let Ok(head_raw) = fs::read_to_string(&head_path)
+                if let Ok(head_raw) = read_bounded_git_file(&head_path, &ws, MAX_GIT_META_BYTES)
                     && let Some(ref_name) = head_raw.trim().strip_prefix("ref:")
                 {
                     let ref_rel = ref_name.trim();
-                    let loose = git_dir.join(ref_rel);
-                    deps.push(loose);
-                    if let Some(common) = resolve_git_commondir(&git_dir, &ws) {
-                        deps.push(common.join(ref_rel));
-                        deps.push(common.join("packed-refs"));
+                    if validate_git_ref_name(ref_rel).is_ok() {
+                        deps.push(git_dir.join(ref_rel));
+                        if let Some(common) = resolve_git_commondir(&git_dir, &ws) {
+                            deps.push(common.join(ref_rel));
+                            deps.push(common.join("packed-refs"));
+                        }
                     }
                 }
                 deps.push(head_path);
@@ -994,6 +1019,7 @@ fn run_op_uncached(
             files_only,
             max_matches,
             extensions,
+            context_lines,
             ..
         } => run_search_text(
             target,
@@ -1008,6 +1034,7 @@ fn run_op_uncached(
             *files_only,
             (*max_matches).clamp(1, 10_000),
             extensions,
+            (*context_lines).min(10),
             max_output,
             deadline,
             cancellation,
@@ -1088,6 +1115,22 @@ fn run_op_uncached(
         NativeOp::RepoInspect { .. } => {
             run_repo_inspect(target, workspace_root).map(|p| (p, Vec::new()))
         }
+        NativeOp::RepoOverview {
+            extensions,
+            respect_gitignore,
+            include_hidden,
+            top_n,
+            ..
+        } => run_repo_overview(
+            target,
+            workspace_root,
+            extensions,
+            *respect_gitignore,
+            *include_hidden,
+            (*top_n).clamp(1, 50),
+            deadline,
+            cancellation,
+        ),
     }
 }
 
@@ -1305,6 +1348,54 @@ struct MatchHit {
     file: String,
     line_number: usize,
     line: String,
+    before: Vec<String>,
+    after: Vec<String>,
+}
+
+fn extract_context_lines(
+    raw: &[u8],
+    line_start: usize,
+    line_end_raw: usize,
+    context_lines: usize,
+) -> (Vec<String>, Vec<String>) {
+    if context_lines == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let clip_slice = |slice: &[u8]| -> String {
+        let trimmed = slice.strip_suffix(b"\r").unwrap_or(slice);
+        let s = String::from_utf8_lossy(trimmed);
+        if s.len() > 400 {
+            let end = s.floor_char_boundary(400);
+            format!("{}...", &s[..end])
+        } else {
+            s.into_owned()
+        }
+    };
+
+    let mut before = Vec::with_capacity(context_lines);
+    let mut cur_end = line_start;
+    for _ in 0..context_lines {
+        if cur_end == 0 {
+            break;
+        }
+        let prev_nl = cur_end - 1;
+        let prev_start = memrchr(b'\n', &raw[..prev_nl]).map_or(0, |i| i + 1);
+        before.push(clip_slice(&raw[prev_start..prev_nl]));
+        cur_end = prev_start;
+    }
+    before.reverse();
+
+    let mut after = Vec::with_capacity(context_lines);
+    let mut cur_start = (line_end_raw + 1).min(raw.len());
+    for _ in 0..context_lines {
+        if cur_start >= raw.len() {
+            break;
+        }
+        let next_end = memchr(b'\n', &raw[cur_start..]).map_or(raw.len(), |i| cur_start + i);
+        after.push(clip_slice(&raw[cur_start..next_end]));
+        cur_start = (next_end + 1).min(raw.len());
+    }
+    (before, after)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1315,6 +1406,7 @@ fn scan_raw_bytes_for_matches(
     count_only: bool,
     files_only: bool,
     max_matches: usize,
+    context_lines: usize,
     global_hits_collected: &AtomicUsize,
     local_hits: &mut Vec<MatchHit>,
     local_files: &mut Vec<(String, usize)>,
@@ -1374,10 +1466,14 @@ fn scan_raw_bytes_for_matches(
                         } else {
                             line_str.into_owned()
                         };
+                        let (before, after) =
+                            extract_context_lines(raw, line_start, line_end_raw, context_lines);
                         local_hits.push(MatchHit {
                             file: rel.to_owned(),
                             line_number: line_num,
                             line: clipped,
+                            before,
+                            after,
                         });
                     }
                 }
@@ -1437,10 +1533,14 @@ fn scan_raw_bytes_for_matches(
                         } else {
                             line_str.into_owned()
                         };
+                        let (before, after) =
+                            extract_context_lines(raw, line_start, line_end_raw, context_lines);
                         local_hits.push(MatchHit {
                             file: rel.to_owned(),
                             line_number: line_num,
                             line: clipped,
+                            before,
+                            after,
                         });
                     }
                 }
@@ -1476,6 +1576,7 @@ fn run_search_text(
     files_only: bool,
     max_matches: usize,
     extensions: &[String],
+    context_lines: usize,
     max_output: usize,
     deadline: Instant,
     cancellation: &CancellationToken,
@@ -1599,6 +1700,7 @@ fn run_search_text(
                 count_only,
                 files_only,
                 max_matches,
+                context_lines,
                 &global_hits_collected,
                 &mut lh,
                 &mut lf,
@@ -1635,6 +1737,7 @@ fn run_search_text(
                     count_only,
                     files_only,
                     max_matches,
+                    context_lines,
                     &global_hits_collected,
                     &mut lh,
                     &mut lf,
@@ -1826,6 +1929,7 @@ fn run_search_text(
                             count_only,
                             files_only,
                             max_matches,
+                            context_lines,
                             &global_hits,
                             &mut flusher.hits,
                             &mut flusher.files,
@@ -1921,18 +2025,27 @@ fn run_search_text(
         let mut emitted = Vec::new();
         let mut approx_bytes = 0usize;
         for h in all_hits {
+            let ctx_len: usize = h.before.iter().map(String::len).sum::<usize>()
+                + h.after.iter().map(String::len).sum::<usize>();
             if emitted.len() >= max_matches
-                || approx_bytes + h.line.len() + h.file.len() + 32 > max_output
+                || approx_bytes + h.line.len() + h.file.len() + ctx_len + 32 > max_output
             {
                 truncated = true;
                 break;
             }
-            approx_bytes += h.line.len() + h.file.len() + 32;
-            emitted.push(json!({
+            approx_bytes += h.line.len() + h.file.len() + ctx_len + 32;
+            let mut item = json!({
                 "file": h.file,
                 "line": h.line_number,
                 "text": h.line,
-            }));
+            });
+            if !h.before.is_empty() {
+                item["before"] = json!(h.before);
+            }
+            if !h.after.is_empty() {
+                item["after"] = json!(h.after);
+            }
+            emitted.push(item);
         }
         if total_matching_lines > emitted.len() {
             truncated = true;
@@ -2711,6 +2824,88 @@ fn run_repo_inspect(target: &Path, workspace_root: &Path) -> Result<CachedNative
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_repo_overview(
+    target: &Path,
+    workspace_root: &Path,
+    extensions: &[String],
+    respect_gitignore: bool,
+    include_hidden: bool,
+    top_n: usize,
+    deadline: Instant,
+    cancellation: &CancellationToken,
+) -> Result<(CachedNativePayload, Vec<PathBuf>), CliError> {
+    let git_payload = run_repo_inspect(target, workspace_root)?;
+    let (counts_payload, deps) = run_count_lines(
+        target,
+        workspace_root,
+        extensions,
+        respect_gitignore,
+        include_hidden,
+        Some(top_n),
+        deadline,
+        cancellation,
+    )?;
+
+    // Also compute extension counts in one fast walk if no extension filter was passed,
+    // or summarize directly from counts_payload.
+    let mut ext_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut builder = WalkBuilder::new(target);
+    builder
+        .hidden(!include_hidden)
+        .git_ignore(respect_gitignore)
+        .git_global(respect_gitignore)
+        .git_exclude(respect_gitignore)
+        .ignore(respect_gitignore)
+        .parents(respect_gitignore)
+        .threads(1);
+    for entry in builder.build().flatten() {
+        check_control(cancellation, deadline)?;
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        if !WorkspaceGuard::dir_entry_within_root(&entry, workspace_root) {
+            continue;
+        }
+        if !has_matching_ext(entry.path(), extensions) {
+            continue;
+        }
+        let ext = entry
+            .path()
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_else(|| "(none)".into());
+        *ext_counts.entry(ext).or_insert(0) += 1;
+    }
+    let mut ext_vec: Vec<(String, usize)> = ext_counts.into_iter().collect();
+    ext_vec.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    ext_vec.truncate(20);
+    let ext_json: Vec<Value> = ext_vec
+        .into_iter()
+        .map(|(ext, files)| json!({ "ext": ext, "files": files }))
+        .collect();
+
+    Ok((
+        CachedNativePayload {
+            files_scanned: counts_payload.files_scanned,
+            bytes_read: counts_payload.bytes_read + git_payload.bytes_read,
+            truncated: counts_payload.truncated,
+            exit_code: 0,
+            data: json!({
+                "git": git_payload.data,
+                "total_files": counts_payload.data["total_files"],
+                "total_lines": counts_payload.data["total_lines"],
+                "total_bytes": counts_payload.data["total_bytes"],
+                "extensions": ext_json,
+                "top_files": counts_payload.data["top_files"],
+            }),
+        },
+        deps,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2788,6 +2983,7 @@ mod tests {
             files_only: false,
             max_matches: 100,
             extensions: vec!["rs".into()],
+            context_lines: 0,
         };
         let r1 = execute_native_op(&search_op, &guard, Some(&cache), &opts, &token).unwrap();
         assert_eq!(r1.decision.cache_status, CacheStatus::Miss);

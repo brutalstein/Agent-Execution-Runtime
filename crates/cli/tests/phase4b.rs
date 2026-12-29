@@ -136,6 +136,7 @@ fn zero_sleep_immediate_freshness_across_file_dir_and_git_ref_updates() {
         files_only: false,
         max_matches: 100,
         extensions: vec![],
+        context_lines: 0,
     };
     let s1 = execute_native_op(&search_op, &guard, Some(&cache), &strict_opts, &cancel).unwrap();
     assert_eq!(s1.data["total_matching_lines"], 1);
@@ -185,6 +186,7 @@ fn nested_gitignore_overflow_and_unseen_pattern_snapshot_correctness() {
         files_only: false,
         max_matches: 100,
         extensions: vec!["rs".into()],
+        context_lines: 0,
     };
     let mut r1 = execute_native_op(&q1, &guard, Some(&cache), &watcher_opts, &cancel).unwrap();
     if cache.stats().search_snapshots == 0 {
@@ -212,6 +214,7 @@ fn nested_gitignore_overflow_and_unseen_pattern_snapshot_correctness() {
         files_only: false,
         max_matches: 100,
         extensions: vec!["rs".into()],
+        context_lines: 0,
     };
     let r2 = execute_native_op(&q2, &guard, Some(&cache), &watcher_opts, &cancel).unwrap();
     assert_eq!(r2.data["total_matching_lines"], 1);
@@ -398,6 +401,7 @@ fn differential_native_search_and_line_count_against_independent_reference() {
         files_only: false,
         max_matches: 10_000,
         extensions: vec![],
+        context_lines: 0,
     };
     let res = execute_native_op(&search_op, &guard, None, &opts, &cancel).unwrap();
     let expected_total_lines: usize = ref_line_matches.values().map(Vec::len).sum();
@@ -473,6 +477,7 @@ fn bounded_native_execution_and_worktree_authorization_guards() {
         files_only: false,
         max_matches: 100,
         extensions: vec![],
+        context_lines: 0,
     };
     let err = execute_native_op(&too_many, &guard, None, &opts, &cancel).unwrap_err();
     assert_eq!(err.category, ErrorCategory::InvalidRequest);

@@ -728,8 +728,18 @@ fn tool_native_definition() -> Value {
             "enum": [
                 "pwd", "path_info", "stat", "list_dir", "find_files",
                 "search_text", "read_file", "count_lines", "log_query",
-                "text_transform", "repo_inspect", "query_output"
+                "text_transform", "repo_inspect", "repo_overview",
+                "batch", "query_output"
             ]
+        }),
+    );
+    props.insert(
+        "steps".into(),
+        json!({
+            "type": "array",
+            "minItems": 1,
+            "maxItems": MAX_BATCH_COMMANDS,
+            "items": { "type": "object" }
         }),
     );
     for key in [
@@ -788,6 +798,7 @@ fn tool_native_definition() -> Value {
         ("top_k", 1, 100),
         ("max_samples", 0, 200),
         ("limit", 1, 100_000),
+        ("context_lines", 0, 10),
         ("timeout_ms", 1, 300_000),
         ("max_output_bytes", 1, 1_048_576),
     ] {
@@ -799,7 +810,7 @@ fn tool_native_definition() -> Value {
 
     json!({
         "name": "aer_native",
-        "description": "Run a zero-spawn, workspace-authorized, cached read-only native op: pwd, path_info, stat, list_dir, find_files (extensions/file_type/max_depth), search_text (pattern or patterns[], fixed_strings, count_only, extensions), read_file (path, start_line, end_line), count_lines (path or cwd+extensions+top_n), log_query (path/cwd, pattern filter, extract_field e.g. 'ip' for key=val, top_k), text_transform, repo_inspect, or query_output (output_ref).",
+        "description": "Zero-spawn, workspace-authorized read-only native ops: pwd, path_info, stat, list_dir, find_files (extensions/file_type/max_depth), search_text (pattern or patterns[], fixed_strings, count_only, context_lines 0..10), read_file (path, start_line, end_line), count_lines (path or cwd+extensions+top_n), log_query (path/cwd, pattern filter, extract_field e.g. 'ip', top_k), text_transform, repo_inspect, repo_overview (git+counts+top_files in 1 call), batch (steps:[{id?,op,...}] up to 16 parallel read-only ops in 1 call), or query_output (output_ref).",
         "inputSchema": {
             "type": "object",
             "properties": Value::Object(props),
@@ -1239,6 +1250,243 @@ fn dispatch_native_tool(
         });
 
     // Strip transport-level fields before deserializing the typed NativeOp.
+    if op_name == "batch" {
+        let raw_steps = obj.get("steps").and_then(Value::as_array).ok_or_else(|| {
+            (
+                JSONRPC_INVALID_PARAMS,
+                "`aer_native` op `batch` requires a non-empty `steps` array".into(),
+            )
+        })?;
+        if raw_steps.is_empty() || raw_steps.len() > MAX_BATCH_COMMANDS {
+            return Err((
+                JSONRPC_INVALID_PARAMS,
+                format!("`batch` accepts between 1 and {MAX_BATCH_COMMANDS} steps"),
+            ));
+        }
+
+        let (guard, config_digest, policy_consistency) = match state.session.native_context() {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                let msg = err.message.clone();
+                let val = json!({
+                    "ok": false,
+                    "error": {
+                        "category": crate::error::category_name(err.category),
+                        "message": err.message,
+                        "hint": err.hint,
+                    }
+                });
+                return Ok(wrap_tool_result(val, msg, true, supports_structured));
+            }
+        };
+        let batch_consistency = match CacheConsistencyMode::enforce_policy(
+            policy_consistency,
+            requested_consistency,
+        ) {
+            Ok(mode) => mode,
+            Err(msg) => {
+                let val = json!({
+                    "ok": false,
+                    "error": {
+                        "category": crate::error::category_name(crate::error::ErrorCategory::AuthorizationRejected),
+                        "message": msg,
+                    }
+                });
+                return Ok(wrap_tool_result(val, msg, true, supports_structured));
+            }
+        };
+
+        let top_cwd = obj.get("cwd").and_then(Value::as_str).map(str::to_owned);
+        let mut parsed_steps: Vec<(String, String, NativeOp, NativeExecOptions)> =
+            Vec::with_capacity(raw_steps.len());
+        for (idx, step_val) in raw_steps.iter().enumerate() {
+            let Some(step_obj) = step_val.as_object() else {
+                return Err((
+                    JSONRPC_INVALID_PARAMS,
+                    format!("batch step {idx} must be an object"),
+                ));
+            };
+            let step_id = step_obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("step_{idx}"));
+            let step_op_name = step_obj
+                .get("op")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    (
+                        JSONRPC_INVALID_PARAMS,
+                        format!("batch step `{step_id}` missing string `op`"),
+                    )
+                })?
+                .to_owned();
+            if step_op_name == "batch" || step_op_name == "query_output" {
+                return Err((
+                    JSONRPC_INVALID_PARAMS,
+                    format!("batch step `{step_id}` cannot nest `{step_op_name}`"),
+                ));
+            }
+            let step_fresh = step_obj
+                .get("fresh")
+                .and_then(Value::as_bool)
+                .unwrap_or(fresh);
+            let step_req_c = if step_fresh {
+                Some(CacheConsistencyMode::Bypass)
+            } else if let Some(rc) = step_obj.get("consistency").and_then(Value::as_str) {
+                Some(CacheConsistencyMode::parse(rc).ok_or_else(|| {
+                    (
+                        JSONRPC_INVALID_PARAMS,
+                        format!("batch step `{step_id}` has invalid consistency `{rc}`"),
+                    )
+                })?)
+            } else {
+                None
+            };
+            let step_consistency = match CacheConsistencyMode::enforce_policy(
+                batch_consistency,
+                step_req_c,
+            ) {
+                Ok(m) => m,
+                Err(msg) => {
+                    let val = json!({
+                        "ok": false,
+                        "error": {
+                            "category": crate::error::category_name(crate::error::ErrorCategory::AuthorizationRejected),
+                            "message": msg,
+                        }
+                    });
+                    return Ok(wrap_tool_result(val, msg, true, supports_structured));
+                }
+            };
+            let step_timeout = step_obj
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(timeout_ms);
+            let step_max_out = step_obj
+                .get("max_output_bytes")
+                .and_then(Value::as_u64)
+                .map_or(max_output_bytes, |v| v as usize);
+
+            let mut clean = step_obj.clone();
+            for k in [
+                "id",
+                "fresh",
+                "consistency",
+                "timeout_ms",
+                "max_output_bytes",
+            ] {
+                clean.remove(k);
+            }
+            if !clean.contains_key("cwd")
+                && let Some(ref tc) = top_cwd
+            {
+                clean.insert("cwd".into(), Value::String(tc.clone()));
+            }
+            let step_op: NativeOp =
+                serde_json::from_value(Value::Object(clean)).map_err(|err| {
+                    (
+                        JSONRPC_INVALID_PARAMS,
+                        format!("invalid batch step `{step_id}` ({step_op_name}): {err}"),
+                    )
+                })?;
+            parsed_steps.push((
+                step_id,
+                step_op_name,
+                step_op,
+                NativeExecOptions {
+                    timeout_ms: step_timeout,
+                    max_output_bytes: step_max_out,
+                    fresh: step_fresh,
+                    consistency: step_consistency,
+                    config_digest: config_digest.to_string(),
+                },
+            ));
+        }
+
+        let batch_started = std::time::Instant::now();
+        let step_results: Vec<Value> = std::thread::scope(|s| {
+            let handles: Vec<_> = parsed_steps
+                .iter()
+                .map(|(step_id, step_op_name, step_op, step_opts)| {
+                    let guard_ref = &guard;
+                    let cache_ref = &state.cache;
+                    let tel_ref = &state.telemetry;
+                    s.spawn(move || {
+                        match execute_native_op(
+                            step_op,
+                            guard_ref,
+                            Some(cache_ref),
+                            step_opts,
+                            token,
+                        ) {
+                            Ok(receipt) => {
+                                tel_ref
+                                    .record_strategy(receipt.decision.strategy, receipt.elapsed_us);
+                                json!({
+                                    "id": step_id,
+                                    "op": receipt.op,
+                                    "ok": receipt.ok,
+                                    "exit_code": receipt.exit_code,
+                                    "elapsed_us": receipt.elapsed_us,
+                                    "files_scanned": receipt.files_scanned,
+                                    "truncated": receipt.truncated,
+                                    "decision": receipt.decision,
+                                    "data": receipt.data,
+                                })
+                            }
+                            Err(err) => json!({
+                                "id": step_id,
+                                "op": step_op_name,
+                                "ok": false,
+                                "error": {
+                                    "category": crate::error::category_name(err.category),
+                                    "message": err.message,
+                                    "hint": err.hint,
+                                }
+                            }),
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        json!({
+                            "ok": false,
+                            "error": { "category": "internal", "message": "batch worker panicked" }
+                        })
+                    })
+                })
+                .collect()
+        });
+
+        let total_elapsed_us = batch_started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let succeeded = step_results
+            .iter()
+            .filter(|r| r.get("ok").and_then(Value::as_bool).unwrap_or(false))
+            .count();
+        let failed = step_results.len().saturating_sub(succeeded);
+        let summary = format!(
+            "native batch steps={} ok={} failed={} elapsed={}us",
+            step_results.len(),
+            succeeded,
+            failed,
+            total_elapsed_us
+        );
+        let val = json!({
+            "ok": failed == 0,
+            "op": "batch",
+            "elapsed_us": total_elapsed_us,
+            "total_steps": step_results.len(),
+            "succeeded": succeeded,
+            "failed": failed,
+            "results": step_results,
+        });
+        return Ok(wrap_tool_result(val, summary, false, supports_structured));
+    }
+
     let mut op_obj = obj.clone();
     op_obj.remove("fresh");
     op_obj.remove("consistency");
