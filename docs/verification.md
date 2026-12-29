@@ -50,6 +50,15 @@ A private boundary-error injection checks that exec is refused while
 the actual OS errno is preserved. No equivalent Darwin claim yet.
 Run the full matrix and inspect the native Linux test logs.
 
+## Phase 2b candidate
+
+macOS and Linux run the same native descriptor inheritance positive
+and negative controls, plus session/group identity and removed cwd
+failure/reuse tests. The Darwin launch uses a separate native wrapper
+but shares cleanup, cancellation and output accounting. Require the
+exact full CI matrix, including FD inventory and old Darwin regression
+tests. No Mac x64 or earlier macOS release claim without native tests.
+
 ## Acceptance discipline
 
 - Reproduce failure, add a regression test, fix the root cause, then rerun relevant tests.
