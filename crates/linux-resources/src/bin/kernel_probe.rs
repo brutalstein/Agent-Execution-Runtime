@@ -29,9 +29,15 @@ mod linux {
 
     fn spawn(group: &mut Group, mode: &str) -> io::Result<Child> {
         let attachment = group.prepare_attachment()?;
-        assert!(group.prepare_attachment().is_err(), "second attachment must be refused");
+        assert!(
+            group.prepare_attachment().is_err(),
+            "second attachment must be refused"
+        );
         let mut command = Command::new(env::current_exe()?);
-        command.arg(mode).stdin(Stdio::null()).stdout(Stdio::piped());
+        command
+            .arg(mode)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
         // SAFETY: the child callback writes only to the prepared cgroup
         // membership descriptor using async-signal-safe operations.
         unsafe { command.pre_exec(move || attachment.join_current_process()) };
@@ -91,17 +97,23 @@ mod linux {
         group.kill_members()?;
         assert_eq!(root.wait()?.signal(), Some(libc::SIGKILL));
         finish(group)?;
-        println!("PASS cgroup.kill: populated tree, root termination, empty observation and removal");
+        println!(
+            "PASS cgroup.kill: populated tree, root termination, empty observation and removal"
+        );
         println!("PASS all four delegated kernel resource probes");
         Ok(())
     }
 
     pub fn main() -> io::Result<()> {
-        let arg = env::args_os().nth(1).expect("delegated parent or fixture mode");
+        let arg = env::args_os()
+            .nth(1)
+            .expect("delegated parent or fixture mode");
         match arg.to_str() {
             Some("--fixture-noop") => Ok(()),
             Some("--fixture-fork") => {
-                let result = Command::new(env::current_exe()?).arg("--fixture-noop").status();
+                let result = Command::new(env::current_exe()?)
+                    .arg("--fixture-noop")
+                    .status();
                 match result {
                     Ok(status) => assert!(status.success()),
                     Err(error) if error.raw_os_error() == Some(libc::EAGAIN) => {

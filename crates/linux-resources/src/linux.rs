@@ -43,18 +43,26 @@ impl ResourceLimits {
     }
 
     fn cpu_max(self) -> String {
-        format!("{} {PERIOD_US}", u64::from(self.cpu_millis) * PERIOD_US / 1000)
+        format!(
+            "{} {PERIOD_US}",
+            u64::from(self.cpu_millis) * PERIOD_US / 1000
+        )
     }
 }
 
 fn unified_membership(record: &str) -> io::Result<PathBuf> {
     let mut entries = record.lines().filter_map(|line| line.strip_prefix("0::"));
-    let path = entries.next().ok_or_else(|| io::Error::other("no unified cgroup"))?;
+    let path = entries
+        .next()
+        .ok_or_else(|| io::Error::other("no unified cgroup"))?;
     let path = Path::new(path);
     if entries.next().is_some()
         || !path.is_absolute()
         || path.components().any(|part| {
-            matches!(part, std::path::Component::ParentDir | std::path::Component::CurDir)
+            matches!(
+                part,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
         })
     {
         return Err(io::Error::other("invalid unified cgroup membership"));
@@ -85,10 +93,14 @@ fn validate_parent(parent: &Path) -> io::Result<PathBuf> {
         || member.parent() != Some(parent.as_path())
         || !is_cgroup2(&parent)?
     {
-        return Err(io::Error::other("expected explicit delegated parent of supervisor leaf"));
+        return Err(io::Error::other(
+            "expected explicit delegated parent of supervisor leaf",
+        ));
     }
     if fs::read_to_string(parent.join("cgroup.type"))?.trim() != "domain"
-        || !fs::read_to_string(parent.join("cgroup.procs"))?.trim().is_empty()
+        || !fs::read_to_string(parent.join("cgroup.procs"))?
+            .trim()
+            .is_empty()
     {
         return Err(io::Error::other("delegated parent must be an empty domain"));
     }
@@ -130,7 +142,9 @@ fn counter(record: &str, key: &str) -> io::Result<u64> {
         let mut fields = line.split_whitespace();
         (fields.next()? == key).then_some(fields)
     });
-    let mut fields = values.next().ok_or_else(|| io::Error::other("missing kernel counter"))?;
+    let mut fields = values
+        .next()
+        .ok_or_else(|| io::Error::other("missing kernel counter"))?;
     let value = fields
         .next()
         .ok_or_else(|| io::Error::other("missing counter value"))?
@@ -157,11 +171,15 @@ impl Group {
         // SAFETY: read-only sysconf query, with no pointer arguments.
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         if page_size <= 0 || !limits.memory_bytes.is_multiple_of(page_size as u64) {
-            return Err(io::Error::other("memory limit must align to kernel page size"));
+            return Err(io::Error::other(
+                "memory limit must align to kernel page size",
+            ));
         }
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let sequence = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
             .map_err(|_| io::Error::other("cgroup name space exhausted"))?;
         let directory = parent.join(format!("aer-job-{}-{sequence}", std::process::id()));
         // Never adopt or delete a pre-existing group if mkdir fails.
@@ -214,7 +232,10 @@ impl Group {
     }
 
     pub fn populated(&self) -> io::Result<bool> {
-        match counter(&fs::read_to_string(self.directory.join("cgroup.events"))?, "populated")? {
+        match counter(
+            &fs::read_to_string(self.directory.join("cgroup.events"))?,
+            "populated",
+        )? {
             0 => Ok(false),
             1 => Ok(true),
             _ => Err(io::Error::other("invalid cgroup populated flag")),
@@ -229,15 +250,24 @@ impl Group {
     }
 
     pub fn denied_forks(&self) -> io::Result<u64> {
-        counter(&fs::read_to_string(self.directory.join("pids.events"))?, "max")
+        counter(
+            &fs::read_to_string(self.directory.join("pids.events"))?,
+            "max",
+        )
     }
 
     pub fn oom_kills(&self) -> io::Result<u64> {
-        counter(&fs::read_to_string(self.directory.join("memory.events"))?, "oom_kill")
+        counter(
+            &fs::read_to_string(self.directory.join("memory.events"))?,
+            "oom_kill",
+        )
     }
 
     pub fn throttled_periods(&self) -> io::Result<u64> {
-        counter(&fs::read_to_string(self.directory.join("cpu.stat"))?, "nr_throttled")
+        counter(
+            &fs::read_to_string(self.directory.join("cpu.stat"))?,
+            "nr_throttled",
+        )
     }
 
     /// Kill members of this owned cgroup, not arbitrary PIDs. A successful
@@ -328,8 +358,15 @@ mod tests {
 
     #[test]
     fn cpu_quota_preserves_units() {
-        for (milli, expected) in [(10, "1000 100000"), (100, "10000 100000"), (1000, "100000 100000")] {
-            assert_eq!(ResourceLimits::new(milli, 64 * MIB, 4).unwrap().cpu_max(), expected);
+        for (milli, expected) in [
+            (10, "1000 100000"),
+            (100, "10000 100000"),
+            (1000, "100000 100000"),
+        ] {
+            assert_eq!(
+                ResourceLimits::new(milli, 64 * MIB, 4).unwrap().cpu_max(),
+                expected
+            );
         }
     }
 
@@ -347,7 +384,13 @@ mod tests {
     #[test]
     fn kernel_counter_requires_unique_numeric_value() {
         assert_eq!(counter("other 7\npopulated 0\n", "populated").unwrap(), 0);
-        for record in ["", "populated", "populated yes", "populated 0 1", "populated 0\npopulated 1"] {
+        for record in [
+            "",
+            "populated",
+            "populated yes",
+            "populated 0 1",
+            "populated 0\npopulated 1",
+        ] {
             assert!(counter(record, "populated").is_err());
         }
     }
@@ -355,7 +398,11 @@ mod tests {
     #[test]
     fn root_and_non_cgroup_paths_are_refused() {
         let limits = ResourceLimits::new(100, 64 * MIB, 4).unwrap();
-        for path in [Path::new(CGROUP_ROOT), Path::new("/tmp"), Path::new("relative")] {
+        for path in [
+            Path::new(CGROUP_ROOT),
+            Path::new("/tmp"),
+            Path::new("relative"),
+        ] {
             assert!(Group::create(path, limits).is_err());
         }
     }
