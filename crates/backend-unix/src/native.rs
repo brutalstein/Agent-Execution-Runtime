@@ -2,7 +2,7 @@
 //! capture, and group signals while the root is still exclusively waitable.
 
 use std::{
-    ffi::{CString, c_char, OsStr},
+    ffi::{CString, OsStr, c_char},
     io::{self, Read},
     os::unix::{
         ffi::OsStrExt,
@@ -10,8 +10,7 @@ use std::{
         process::{CommandExt, ExitStatusExt},
     },
     process::{Child, Command, ExitStatus, Stdio},
-    ptr,
-    thread,
+    ptr, thread,
     time::{Duration, Instant},
 };
 
@@ -36,8 +35,15 @@ struct CVector {
 
 impl CVector {
     fn new(owned: Vec<CString>) -> Self {
-        let pointers = owned.iter().map(|s| s.as_ptr()).chain([ptr::null()]).collect();
-        Self { _owned: owned, pointers }
+        let pointers = owned
+            .iter()
+            .map(|s| s.as_ptr())
+            .chain([ptr::null()])
+            .collect();
+        Self {
+            _owned: owned,
+            pointers,
+        }
     }
 
     fn as_ptr(&self) -> *const *const c_char {
@@ -127,7 +133,11 @@ struct Pipe<R> {
 impl<R: Read + AsRawFd> Pipe<R> {
     fn new(reader: R) -> io::Result<Self> {
         nonblocking(&reader)?;
-        Ok(Self { reader, done: false, eof: false })
+        Ok(Self {
+            reader,
+            done: false,
+            eof: false,
+        })
     }
 
     fn drain(&mut self, stream: Stream, capture: &mut CaptureBuffer) -> bool {
@@ -145,7 +155,14 @@ impl<R: Read + AsRawFd> Pipe<R> {
                 capture.push(stream, &bytes[..n]);
                 true
             }
-            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => false,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                false
+            }
             Err(_) => {
                 self.done = true;
                 false
@@ -164,7 +181,10 @@ struct Root {
 impl Root {
     fn new(child: Child) -> Self {
         let pid = child.id() as libc::pid_t;
-        Self { child: Some(child), pid }
+        Self {
+            child: Some(child),
+            pid,
+        }
     }
 
     fn exited_without_reaping(&self) -> io::Result<bool> {
@@ -300,11 +320,16 @@ pub(crate) fn execute(
     let stderr = child.stderr.take().and_then(|pipe| Pipe::new(pipe).ok());
     let (Some(mut stdout), Some(mut stderr)) = (stdout, stderr) else {
         // Root's drop owns cleanup; never report a successful launch result.
-        return (BackendReport::Indeterminate { output: Output::Unavailable }, false);
+        return (
+            BackendReport::Indeterminate {
+                output: Output::Unavailable,
+            },
+            false,
+        );
     };
     let intent = loop {
-        let progressed = stdout.drain(Stream::Stdout, &mut capture)
-            | stderr.drain(Stream::Stderr, &mut capture);
+        let progressed =
+            stdout.drain(Stream::Stdout, &mut capture) | stderr.drain(Stream::Stderr, &mut capture);
         match root.exited_without_reaping() {
             Ok(true) => break Intent::ExitObserved,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -324,8 +349,8 @@ pub(crate) fn execute(
     let mut status = None;
     let mut absent = false;
     loop {
-        let progressed = stdout.drain(Stream::Stdout, &mut capture)
-            | stderr.drain(Stream::Stderr, &mut capture);
+        let progressed =
+            stdout.drain(Stream::Stdout, &mut capture) | stderr.drain(Stream::Stderr, &mut capture);
         if status.is_none() {
             match root.reap() {
                 Ok(observed) => status = observed,
@@ -356,7 +381,11 @@ pub(crate) fn execute(
     let report = match termination {
         Some(termination) => BackendReport::Terminated {
             termination,
-            cleanup: if confirmed { Cleanup::Confirmed } else { Cleanup::Unconfirmed },
+            cleanup: if confirmed {
+                Cleanup::Confirmed
+            } else {
+                Cleanup::Unconfirmed
+            },
             output,
         },
         None => BackendReport::Indeterminate { output },

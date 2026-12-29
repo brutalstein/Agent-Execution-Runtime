@@ -1,4 +1,7 @@
-#![cfg(all(any(target_os = "linux", target_os = "macos"), feature = "test-fixtures"))]
+#![cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "test-fixtures"
+))]
 
 use std::{
     fs,
@@ -10,7 +13,9 @@ use std::{
 };
 
 use aer_backend_unix::{ConfigError, UnixBackend};
-use aer_protocol::{AdmissionError, Isolation, Limits, Network, OperatorPolicy, Request, Requirements};
+use aer_protocol::{
+    AdmissionError, Isolation, Limits, Network, OperatorPolicy, Request, Requirements,
+};
 use aer_runtime::{
     AuthorizationError, CancellationToken, ExitReason, NotStarted, Outcome, Output, Receipt,
     Rejection, Runtime, Termination,
@@ -64,14 +69,20 @@ fn request(args: &[&str], timeout_ms: u64, output_bytes: usize) -> Request {
             isolation: Isolation::TrustedLocal,
             network: Network::Inherit,
         },
-        limits: Limits { timeout_ms, output_bytes },
+        limits: Limits {
+            timeout_ms,
+            output_bytes,
+        },
     }
 }
 
 fn run(args: &[&str], timeout_ms: u64, output_bytes: usize) -> Receipt {
     let workspace = Workspace::new();
     Runtime::new(backend(&workspace), policy())
-        .execute(request(args, timeout_ms, output_bytes), &CancellationToken::default())
+        .execute(
+            request(args, timeout_ms, output_bytes),
+            &CancellationToken::default(),
+        )
         .unwrap()
 }
 
@@ -102,7 +113,10 @@ fn native_argv_round_trip() {
 #[test]
 fn native_nonzero_exit_and_binary_output() {
     let result = run(&["exit"], 10_000, 64);
-    assert_eq!(result.outcome(), Outcome::Terminated(Termination::Exited(ExitReason::Code(7))));
+    assert_eq!(
+        result.outcome(),
+        Outcome::Terminated(Termination::Exited(ExitReason::Code(7)))
+    );
     assert_eq!(capture(&result).stdout(), [0, 255, 10]);
     assert_eq!(capture(&result).stderr(), [254, 0, 13]);
     assert!(capture(&result).is_lossless());
@@ -111,7 +125,10 @@ fn native_nonzero_exit_and_binary_output() {
 #[test]
 fn native_signal_is_not_an_exit_code() {
     let result = run(&["signal"], 10_000, 64);
-    assert_eq!(result.outcome(), Outcome::Terminated(Termination::Exited(ExitReason::Signal(libc::SIGTERM))));
+    assert_eq!(
+        result.outcome(),
+        Outcome::Terminated(Termination::Exited(ExitReason::Signal(libc::SIGTERM)))
+    );
 }
 
 #[test]
@@ -158,7 +175,10 @@ fn cancellation_after_start() {
         .execute(request(&["ready-sleep"], 12_000, 64), &token)
         .unwrap();
     assert!(worker.join().unwrap());
-    assert_eq!(result.outcome(), Outcome::Terminated(Termination::Cancelled));
+    assert_eq!(
+        result.outcome(),
+        Outcome::Terminated(Termination::Cancelled)
+    );
     assert!(capture(&result).streams_complete());
 }
 
@@ -167,7 +187,10 @@ fn root_exit_stops_descendant_and_closes_pipes() {
     let workspace = Workspace::new();
     let started = Instant::now();
     let result = Runtime::new(backend(&workspace), policy())
-        .execute(request(&["descendant"], 10_000, 256), &CancellationToken::default())
+        .execute(
+            request(&["descendant"], 10_000, 256),
+            &CancellationToken::default(),
+        )
         .unwrap();
     assert!(started.elapsed() < Duration::from_secs(8));
     assert!(capture(&result).streams_complete());
@@ -178,7 +201,10 @@ fn root_exit_stops_descendant_and_closes_pipes() {
     // cleanup claim is made when the group remains observable.
     assert!(
         result.outcome().exited_zero()
-            || matches!(result.outcome(), Outcome::Indeterminate(aer_runtime::Uncertainty::CleanupUnconfirmed)),
+            || matches!(
+                result.outcome(),
+                Outcome::Indeterminate(aer_runtime::Uncertainty::CleanupUnconfirmed)
+            ),
         "{result:?}"
     );
     if result.outcome().exited_zero() {
@@ -189,31 +215,42 @@ fn root_exit_stops_descendant_and_closes_pipes() {
 #[test]
 fn cooperative_grant_is_required_and_isolation_is_refused() {
     let workspace = Workspace::new();
-    let mut runtime = Runtime::new(backend(&workspace), OperatorPolicy {
-        allow_cooperative_process_group: false,
-        ..policy()
-    });
+    let mut runtime = Runtime::new(
+        backend(&workspace),
+        OperatorPolicy {
+            allow_cooperative_process_group: false,
+            ..policy()
+        },
+    );
     assert_eq!(
-        runtime.execute(request(&["exit"], 1000, 64), &CancellationToken::default()).unwrap_err(),
+        runtime
+            .execute(request(&["exit"], 1000, 64), &CancellationToken::default())
+            .unwrap_err(),
         Rejection::Admission(AdmissionError::ProcessTreeCleanupUnsupported)
     );
     let mut runtime = Runtime::new(backend(&workspace), policy());
     let mut restricted = request(&["exit"], 1000, 64);
     restricted.requirements.isolation = Isolation::Required;
     assert_eq!(
-        runtime.execute(restricted, &CancellationToken::default()).unwrap_err(),
+        runtime
+            .execute(restricted, &CancellationToken::default())
+            .unwrap_err(),
         Rejection::Admission(AdmissionError::ProcessTreeCleanupUnsupported)
     );
     let mut restricted = request(&["exit"], 1000, 64);
     restricted.requirements.network = Network::Deny;
     assert_eq!(
-        runtime.execute(restricted, &CancellationToken::default()).unwrap_err(),
+        runtime
+            .execute(restricted, &CancellationToken::default())
+            .unwrap_err(),
         Rejection::Admission(AdmissionError::NetworkDenyUnsupported)
     );
     let mut invalid = request(&["exit"], 1000, 64);
     invalid.program = "not-approved".into();
     assert_eq!(
-        runtime.execute(invalid, &CancellationToken::default()).unwrap_err(),
+        runtime
+            .execute(invalid, &CancellationToken::default())
+            .unwrap_err(),
         Rejection::Authorization(AuthorizationError::ProgramNotAllowed)
     );
 }
@@ -245,11 +282,18 @@ fn invalid_native_image_is_rejected_without_shell_fallback() {
     #[cfg(target_os = "linux")]
     fs::write(&path, b"\x7fELFbad\necho unexpected > unexpected\n").unwrap();
     #[cfg(target_os = "macos")]
-    fs::write(&path, b"\xcf\xfa\xed\xfebad\necho unexpected > unexpected\n").unwrap();
+    fs::write(
+        &path,
+        b"\xcf\xfa\xed\xfebad\necho unexpected > unexpected\n",
+    )
+    .unwrap();
     let configured = UnixBackend::new("fixture".into(), path, workspace.0.clone(), vec![]).unwrap();
     let result = Runtime::new(configured, policy())
         .execute(request(&[], 1000, 64), &CancellationToken::default())
         .unwrap();
-    assert_eq!(result.outcome(), Outcome::NotStarted(NotStarted::SpawnFailed));
+    assert_eq!(
+        result.outcome(),
+        Outcome::NotStarted(NotStarted::SpawnFailed)
+    );
     assert!(!workspace.0.join("unexpected").exists());
 }

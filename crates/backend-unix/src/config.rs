@@ -118,7 +118,9 @@ impl Backend for UnixBackend {
 }
 
 fn canonical(path: &Path) -> Option<PathBuf> {
-    path.is_absolute().then(|| fs::canonicalize(path).ok()).flatten()
+    path.is_absolute()
+        .then(|| fs::canonicalize(path).ok())
+        .flatten()
 }
 
 fn native_header(path: &Path) -> bool {
@@ -137,8 +139,14 @@ fn native_header(path: &Path) -> bool {
     {
         matches!(
             u32::from_be_bytes(magic),
-            0xfeedface | 0xcefaedfe | 0xfeedfacf | 0xcffaedfe
-                | 0xcafebabe | 0xbebafeca | 0xcafebabf | 0xbfbafeca
+            0xfeedface
+                | 0xcefaedfe
+                | 0xfeedfacf
+                | 0xcffaedfe
+                | 0xcafebabe
+                | 0xbebafeca
+                | 0xcafebabf
+                | 0xbfbafeca
         )
     }
 }
@@ -176,8 +184,8 @@ mod tests {
 
     #[test]
     fn environment_is_explicit_case_sensitive_and_bounded() {
-        let env = environment_block(vec![("a".into(), "2".into()), ("A".into(), "1".into())])
-            .unwrap();
+        let env =
+            environment_block(vec![("a".into(), "2".into()), ("A".into(), "1".into())]).unwrap();
         assert_eq!(env[0].as_bytes(), b"A=1");
         assert_eq!(env[1].as_bytes(), b"a=2");
         assert!(environment_block(vec![]).unwrap().is_empty());
