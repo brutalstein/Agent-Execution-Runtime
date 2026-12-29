@@ -370,8 +370,12 @@ pub enum NativeOp {
         fixed_strings: bool,
         #[serde(default)]
         case_insensitive: bool,
-        /// Extract frequency counts of `key=value` tokens (e.g. `"ip"`, `"path"`, `"status"`).
+        /// Extract frequency counts of a single `key=value` token (e.g. `"ip"`).
         extract_field: Option<String>,
+        /// Extract frequency counts of multiple `key=value` tokens in ONE shared scan
+        /// (e.g. `["ip", "path"]`), capped at 8 fields.
+        #[serde(default)]
+        extract_fields: Vec<String>,
         /// Optional regex with capture group 1 for custom token extraction.
         extract_regex: Option<String>,
         #[serde(default = "default_top_k")]
@@ -430,7 +434,7 @@ fn default_top_k() -> usize {
     10
 }
 fn default_max_samples() -> usize {
-    20
+    5
 }
 
 impl NativeOp {
@@ -1082,6 +1086,7 @@ fn run_op_uncached(
             fixed_strings,
             case_insensitive,
             extract_field,
+            extract_fields,
             extract_regex,
             top_k,
             max_samples,
@@ -1094,6 +1099,7 @@ fn run_op_uncached(
             *fixed_strings,
             *case_insensitive,
             extract_field.as_deref(),
+            extract_fields,
             extract_regex.as_deref(),
             (*top_k).clamp(1, 100),
             (*max_samples).clamp(0, 200),
@@ -2492,6 +2498,23 @@ fn run_count_lines(
     ))
 }
 
+const MAX_LOG_FIELDS: usize = 8;
+
+#[inline]
+fn extract_kv_token_bytes<'a>(line: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    let pos = memchr::memmem::find(line, prefix)?;
+    let rest = &line[pos + prefix.len()..];
+    let mut end = 0usize;
+    while end < rest.len() {
+        let b = rest[end];
+        if b.is_ascii_whitespace() || b == b',' || b == b';' || b == b'"' {
+            break;
+        }
+        end += 1;
+    }
+    if end == 0 { None } else { Some(&rest[..end]) }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_log_query(
     target: &Path,
@@ -2500,6 +2523,7 @@ fn run_log_query(
     fixed_strings: bool,
     case_insensitive: bool,
     extract_field: Option<&str>,
+    extract_fields: &[String],
     extract_regex: Option<&str>,
     top_k: usize,
     max_samples: usize,
@@ -2509,8 +2533,10 @@ fn run_log_query(
 ) -> Result<CachedNativePayload, CliError> {
     let filter_re = match pattern {
         Some(p) if !p.is_empty() && !fixed_strings => Some(
-            RegexBuilder::new(p)
+            BytesRegexBuilder::new(p)
                 .case_insensitive(case_insensitive)
+                .size_limit(MAX_REGEX_BYTES)
+                .dfa_size_limit(MAX_REGEX_BYTES)
                 .build()
                 .map_err(|err| {
                     CliError::new(
@@ -2536,16 +2562,43 @@ fn run_log_query(
         _ => None,
     };
     let extract_re = match extract_regex {
-        Some(r) if !r.is_empty() => Some(RegexBuilder::new(r).build().map_err(|err| {
-            CliError::new(
-                ErrorCategory::InvalidRequest,
-                format!("invalid log_query extract_regex `{r}`: {err}"),
-            )
-        })?),
+        Some(r) if !r.is_empty() => Some(
+            BytesRegexBuilder::new(r)
+                .size_limit(MAX_REGEX_BYTES)
+                .dfa_size_limit(MAX_REGEX_BYTES)
+                .build()
+                .map_err(|err| {
+                    CliError::new(
+                        ErrorCategory::InvalidRequest,
+                        format!("invalid log_query extract_regex `{r}`: {err}"),
+                    )
+                })?,
+        ),
         _ => None,
     };
 
-    let field_prefix = extract_field.map(|f| format!("{f}="));
+    // Build deduplicated bounded list of key=value fields to extract in ONE shared scan.
+    let mut fields: Vec<(String, Vec<u8>)> = Vec::new();
+    if let Some(f) = extract_field
+        && !f.trim().is_empty()
+    {
+        let clean = f.trim().to_owned();
+        let prefix = format!("{clean}=").into_bytes();
+        fields.push((clean, prefix));
+    }
+    for f in extract_fields {
+        let clean = f.trim();
+        if clean.is_empty() || fields.iter().any(|(k, _)| k == clean) {
+            continue;
+        }
+        if fields.len() >= MAX_LOG_FIELDS {
+            return Err(CliError::new(
+                ErrorCategory::InvalidRequest,
+                format!("log_query accepts at most {MAX_LOG_FIELDS} extract_fields"),
+            ));
+        }
+        fields.push((clean.to_owned(), format!("{clean}=").into_bytes()));
+    }
 
     let mut files = Vec::new();
     if target.is_file() {
@@ -2570,68 +2623,215 @@ fn run_log_query(
         files.sort();
     }
 
-    let mut total_lines = 0usize;
-    let mut matched_lines = 0usize;
-    let mut total_bytes = 0u64;
-    let mut freq: HashMap<String, usize> = HashMap::new();
-    let mut freq_capped = false;
-    let mut samples: Vec<String> = Vec::new();
-    let mut scratch = Vec::with_capacity(64 * 1024);
+    let num_fields = fields.len();
+    let use_regex_extract = num_fields == 0 && extract_re.is_some();
+    let map_slots = if num_fields > 0 {
+        num_fields
+    } else if use_regex_extract {
+        1
+    } else {
+        0
+    };
 
-    for file in &files {
-        check_control(cancellation, deadline)?;
-        let hint_len = fs::metadata(file).ok().map(|m| m.len());
-        let Ok(Some(n)) = read_sized_into_scratch(file, hint_len, &mut scratch) else {
-            continue;
-        };
-        let raw = &scratch[..n];
-        total_bytes += n as u64;
-        if is_probably_binary(raw) {
-            continue;
-        }
-        let text = String::from_utf8_lossy(raw);
-        for line in text.lines() {
-            total_lines += 1;
-            let matched = if let Some(ac) = &filter_ac {
-                ac.find(line.as_bytes()).is_some()
-            } else if let Some(re) = &filter_re {
-                re.is_match(line)
-            } else {
-                true
-            };
-            if !matched {
-                continue;
-            }
-            matched_lines += 1;
-            if samples.len() < max_samples {
-                samples.push(line.to_owned());
-            }
-            if let Some(prefix) = &field_prefix {
-                if let Some(pos) = line.find(prefix.as_str()) {
-                    let rest = &line[pos + prefix.len()..];
-                    let val = rest
-                        .split(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '"')
-                        .next()
-                        .unwrap_or("");
-                    if !val.is_empty() {
-                        if let Some(c) = freq.get_mut(val) {
-                            *c += 1;
-                        } else if freq.len() < MAX_LOG_DISTINCT_KEYS {
-                            freq.insert(val.to_owned(), 1);
+    struct ChunkAcc {
+        total_lines: usize,
+        matched_lines: usize,
+        total_bytes: u64,
+        freqs: Vec<HashMap<Vec<u8>, usize>>,
+        freq_capped: bool,
+        samples: Vec<String>,
+        aborted: bool,
+    }
+
+    let worker_count = if files.len() > 1 {
+        optimal_walk_threads().min(files.len()).max(1)
+    } else {
+        1
+    };
+    let chunk_size = files.len().div_ceil(worker_count).max(1);
+
+    let chunks: Vec<ChunkAcc> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for slice in files.chunks(chunk_size) {
+            let filter_ac = filter_ac.as_ref();
+            let filter_re = filter_re.as_ref();
+            let extract_re = extract_re.as_ref();
+            let fields_ref = &fields;
+            handles.push(scope.spawn(move || {
+                let mut acc = ChunkAcc {
+                    total_lines: 0,
+                    matched_lines: 0,
+                    total_bytes: 0,
+                    freqs: (0..map_slots).map(|_| HashMap::new()).collect(),
+                    freq_capped: false,
+                    samples: Vec::new(),
+                    aborted: false,
+                };
+                let mut scratch = Vec::with_capacity(64 * 1024);
+                let finder_lit = if let (Some(p), true, false) =
+                    (pattern, fixed_strings, case_insensitive)
+                    && !p.is_empty()
+                {
+                    Some(memchr::memmem::Finder::new(p.as_bytes()))
+                } else {
+                    None
+                };
+
+                for file in slice {
+                    if cancellation.is_cancelled() || Instant::now() >= deadline {
+                        acc.aborted = true;
+                        break;
+                    }
+                    let hint_len = fs::metadata(file).ok().map(|m| m.len());
+                    let Ok(Some(n)) = read_sized_into_scratch(file, hint_len, &mut scratch) else {
+                        continue;
+                    };
+                    let raw = &scratch[..n];
+                    acc.total_bytes += n as u64;
+                    if is_probably_binary(raw) {
+                        continue;
+                    }
+
+                    // Fast byte-level line iteration (avoids allocating/scanning UTF-8 copies).
+                    let mut start = 0usize;
+                    for nl in memchr_iter(b'\n', raw) {
+                        let mut line = &raw[start..nl];
+                        if line.ends_with(b"\r") {
+                            line = &line[..line.len() - 1];
+                        }
+                        start = nl + 1;
+                        acc.total_lines += 1;
+
+                        let matched = if let Some(ref f) = finder_lit {
+                            f.find(line).is_some()
+                        } else if let Some(ac) = filter_ac {
+                            ac.find(line).is_some()
+                        } else if let Some(re) = filter_re {
+                            re.is_match(line)
                         } else {
-                            freq_capped = true;
+                            true
+                        };
+                        if !matched {
+                            continue;
+                        }
+                        acc.matched_lines += 1;
+                        if acc.samples.len() < max_samples {
+                            acc.samples.push(String::from_utf8_lossy(line).into_owned());
+                        }
+                        if num_fields > 0 {
+                            for (fi, (_, prefix)) in fields_ref.iter().enumerate() {
+                                if let Some(val) = extract_kv_token_bytes(line, prefix) {
+                                    let map = &mut acc.freqs[fi];
+                                    if let Some(c) = map.get_mut(val) {
+                                        *c += 1;
+                                    } else if map.len() < MAX_LOG_DISTINCT_KEYS {
+                                        map.insert(val.to_vec(), 1);
+                                    } else {
+                                        acc.freq_capped = true;
+                                    }
+                                }
+                            }
+                        } else if let Some(re) = extract_re
+                            && let Some(caps) = re.captures(line)
+                            && let Some(m) = caps.get(1).or_else(|| caps.get(0))
+                        {
+                            let val = m.as_bytes();
+                            let map = &mut acc.freqs[0];
+                            if let Some(c) = map.get_mut(val) {
+                                *c += 1;
+                            } else if map.len() < MAX_LOG_DISTINCT_KEYS {
+                                map.insert(val.to_vec(), 1);
+                            } else {
+                                acc.freq_capped = true;
+                            }
+                        }
+                    }
+                    // Handle trailing line without final '\n'
+                    if start < raw.len() {
+                        let mut line = &raw[start..];
+                        if line.ends_with(b"\r") {
+                            line = &line[..line.len() - 1];
+                        }
+                        acc.total_lines += 1;
+                        let matched = if let Some(ref f) = finder_lit {
+                            f.find(line).is_some()
+                        } else if let Some(ac) = filter_ac {
+                            ac.find(line).is_some()
+                        } else if let Some(re) = filter_re {
+                            re.is_match(line)
+                        } else {
+                            true
+                        };
+                        if matched {
+                            acc.matched_lines += 1;
+                            if acc.samples.len() < max_samples {
+                                acc.samples.push(String::from_utf8_lossy(line).into_owned());
+                            }
+                            if num_fields > 0 {
+                                for (fi, (_, prefix)) in fields_ref.iter().enumerate() {
+                                    if let Some(val) = extract_kv_token_bytes(line, prefix) {
+                                        let map = &mut acc.freqs[fi];
+                                        if let Some(c) = map.get_mut(val) {
+                                            *c += 1;
+                                        } else if map.len() < MAX_LOG_DISTINCT_KEYS {
+                                            map.insert(val.to_vec(), 1);
+                                        } else {
+                                            acc.freq_capped = true;
+                                        }
+                                    }
+                                }
+                            } else if let Some(re) = extract_re
+                                && let Some(caps) = re.captures(line)
+                                && let Some(m) = caps.get(1).or_else(|| caps.get(0))
+                            {
+                                let val = m.as_bytes();
+                                let map = &mut acc.freqs[0];
+                                if let Some(c) = map.get_mut(val) {
+                                    *c += 1;
+                                } else if map.len() < MAX_LOG_DISTINCT_KEYS {
+                                    map.insert(val.to_vec(), 1);
+                                } else {
+                                    acc.freq_capped = true;
+                                }
+                            }
                         }
                     }
                 }
-            } else if let Some(re) = &extract_re
-                && let Some(caps) = re.captures(line)
-                && let Some(m) = caps.get(1).or_else(|| caps.get(0))
-            {
-                let key = m.as_str();
-                if let Some(c) = freq.get_mut(key) {
-                    *c += 1;
-                } else if freq.len() < MAX_LOG_DISTINCT_KEYS {
-                    freq.insert(key.to_owned(), 1);
+                acc
+            }));
+        }
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+
+    if chunks.iter().any(|c| c.aborted) {
+        check_control(cancellation, deadline)?;
+    }
+
+    let mut total_lines = 0usize;
+    let mut matched_lines = 0usize;
+    let mut total_bytes = 0u64;
+    let mut freq_capped = false;
+    let mut samples: Vec<String> = Vec::new();
+    let mut merged_freqs: Vec<HashMap<Vec<u8>, usize>> =
+        (0..map_slots).map(|_| HashMap::new()).collect();
+
+    for ch in chunks {
+        total_lines += ch.total_lines;
+        matched_lines += ch.matched_lines;
+        total_bytes += ch.total_bytes;
+        freq_capped |= ch.freq_capped;
+        for s in ch.samples {
+            if samples.len() < max_samples {
+                samples.push(s);
+            }
+        }
+        for (fi, map) in ch.freqs.into_iter().enumerate() {
+            let dst = &mut merged_freqs[fi];
+            for (k, v) in map {
+                if let Some(c) = dst.get_mut(&k) {
+                    *c += v;
+                } else if dst.len() < MAX_LOG_DISTINCT_KEYS {
+                    dst.insert(k, v);
                 } else {
                     freq_capped = true;
                 }
@@ -2639,26 +2839,43 @@ fn run_log_query(
         }
     }
 
-    let mut top: Vec<(String, usize)> = freq.into_iter().collect();
-    top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let top_values: Vec<Value> = top
-        .into_iter()
-        .take(top_k)
-        .map(|(v, c)| json!({ "value": v, "count": c }))
-        .collect();
+    let sort_top = |map: HashMap<Vec<u8>, usize>| -> Vec<Value> {
+        let mut pairs: Vec<(String, usize)> = map
+            .into_iter()
+            .map(|(k, v)| (String::from_utf8_lossy(&k).into_owned(), v))
+            .collect();
+        pairs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        pairs
+            .into_iter()
+            .take(top_k)
+            .map(|(v, c)| json!({ "value": v, "count": c }))
+            .collect()
+    };
+
+    let mut sorted_lists: Vec<Vec<Value>> = merged_freqs.into_iter().map(sort_top).collect();
+    let top_values = sorted_lists.first().cloned().unwrap_or_default();
+
+    let mut data = json!({
+        "files_scanned": files.len(),
+        "total_lines": total_lines,
+        "matched_lines": matched_lines,
+        "top_values": top_values,
+        "samples": samples,
+    });
+    if num_fields > 0 {
+        let mut field_map = serde_json::Map::new();
+        for ((fname, _), list) in fields.into_iter().zip(sorted_lists.drain(..)) {
+            field_map.insert(fname, Value::Array(list));
+        }
+        data["field_counts"] = Value::Object(field_map);
+    }
 
     Ok(CachedNativePayload {
         files_scanned: files.len(),
         bytes_read: total_bytes,
         truncated: freq_capped || (matched_lines > samples.len() && max_samples > 0),
         exit_code: 0,
-        data: json!({
-            "files_scanned": files.len(),
-            "total_lines": total_lines,
-            "matched_lines": matched_lines,
-            "top_values": top_values,
-            "samples": samples,
-        }),
+        data,
     })
 }
 
@@ -3169,6 +3386,7 @@ mod tests {
             fixed_strings: true,
             case_insensitive: false,
             extract_field: Some("ip".into()),
+            extract_fields: Vec::new(),
             extract_regex: None,
             top_k: 3,
             max_samples: 5,

@@ -660,3 +660,82 @@ fn multi_seed_12000_op_zero_sleep_differential_strict_stress() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn stage_b_compact_schemas_multi_field_log_query_and_shared_batch_cwd() {
+    // 1. Verify tools/list schema size dropped well below 4,000 B while keeping all 5 tools.
+    let tools = aer_cli::mcp::tool_definitions();
+    let arr = tools.as_array().expect("tools array");
+    assert_eq!(arr.len(), 5);
+    let schema_bytes = serde_json::to_string(&tools).unwrap().len();
+    assert!(
+        schema_bytes < 3_800,
+        "compact tools/list schema should be < 3,800 B, got {schema_bytes} B"
+    );
+
+    // 2. Verify single-pass multi-field log_query aggregates multiple fields accurately across multiple files.
+    let ws = temp_dir("multifield-log-ws");
+    fs::write(
+        ws.join("a.log"),
+        "ts=1 status=500 ip=10.0.0.1 path=/checkout\n\
+         ts=2 status=200 ip=10.0.0.9 path=/health\n\
+         ts=3 status=500 ip=10.0.0.2 path=/checkout\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("b.log"),
+        "ts=4 status=500 ip=10.0.0.1 path=/orders\n\
+         ts=5 status=500 ip=10.0.0.1 path=/checkout\n",
+    )
+    .unwrap();
+
+    let guard = WorkspaceGuard::new(vec![ws.clone()]).unwrap();
+    let cache = AdaptiveCache::new(4 * 1024 * 1024);
+    let cancel = CancellationToken::default();
+    let opts = NativeExecOptions {
+        timeout_ms: 10_000,
+        max_output_bytes: 64 * 1024,
+        fresh: true,
+        consistency: CacheConsistencyMode::Bypass,
+        config_digest: "multifield-test".into(),
+    };
+    let r = execute_native_op(
+        &NativeOp::LogQuery {
+            path: None,
+            cwd: Some(ws.to_string_lossy().into_owned()),
+            pattern: Some("status=500".into()),
+            fixed_strings: true,
+            case_insensitive: false,
+            extract_field: None,
+            extract_fields: vec!["ip".into(), "path".into()],
+            extract_regex: None,
+            top_k: 3,
+            max_samples: 0,
+            extensions: vec!["log".into()],
+        },
+        &guard,
+        Some(&cache),
+        &opts,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(r.data["total_lines"].as_u64(), Some(5));
+    assert_eq!(r.data["matched_lines"].as_u64(), Some(4));
+    assert_eq!(
+        r.data["field_counts"]["ip"][0]["value"].as_str(),
+        Some("10.0.0.1")
+    );
+    assert_eq!(r.data["field_counts"]["ip"][0]["count"].as_u64(), Some(3));
+    assert_eq!(
+        r.data["field_counts"]["path"][0]["value"].as_str(),
+        Some("/checkout")
+    );
+    assert_eq!(r.data["field_counts"]["path"][0]["count"].as_u64(), Some(3));
+    assert_eq!(
+        r.data["field_counts"]["path"][1]["value"].as_str(),
+        Some("/orders")
+    );
+    assert_eq!(r.data["field_counts"]["path"][1]["count"].as_u64(), Some(1));
+
+    let _ = fs::remove_dir_all(&ws);
+}

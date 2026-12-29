@@ -1299,13 +1299,11 @@ const AER_RULE_BEGIN: &str = "<!-- aer:rules:begin -->";
 const AER_RULE_END: &str = "<!-- aer:rules:end -->";
 const AER_OWNED_RULE_HEADER: &str = "<!-- aer:owned-rule:v1 -->";
 
-const AER_RULE_BODY: &str = "# AER Execution Engine (`aer` MCP)\n\n\
-- Prefer `aer` MCP tools (`aer_native`, `aer_execute`) over shell commands for repo search, file discovery, line counts, log queries, git inspection, and approved command execution.\n\
-- Batch independent read-only queries in ONE call via `aer_native(op=\"batch\", cwd=\".\", steps=[...])` (`search_text`, `find_files`, `count_lines`, `log_query`, `read_file`, `repo_inspect`, `repo_overview`).\n\
-- Pass `context_lines: 2` on `search_text` to read surrounding code in one call, or `patterns: [...]`, `fixed_strings: true`, `count_only: true` for multi-symbol counts.\n\
-- `aer_native` respects `.gitignore` by default and validates workspace freshness; avoid redundant shell cross-checks on `ok: true` results unless `truncated: true`.\n\
-- Use `aer_execute` for commands that may spawn background helpers (avoids orphan-pipe hangs); use `output_mode: \"digest\"` for verbose build/test output and `query_output` only if raw lines are needed.\n\
-- Fall back cleanly to built-in tools if an operation or program is unsupported or unauthorized by AER.\n";
+const AER_RULE_BODY: &str = "# AER (`aer` MCP)\n\n\
+- Combine multiple read-only repo checks in ONE call via `aer_native(op=\"batch\", cwd=\".\", steps=[...])` (`search_text`, `count_lines`, `find_files`, `read_file`, `log_query`, `repo_inspect`, `repo_overview`).\n\
+- For multi-field log triage, pass `extract_fields: [\"ip\",\"path\"]` and `max_samples: 0` in ONE `log_query` call.\n\
+- Use `aer_execute` for approved commands that may spawn orphan children, and `aer_execute_batch(mode=\"parallel\", cwd=\".\", commands=[...])` for parallel read-only git/cli queries.\n\
+- Trust `ok: true` AER results without redundant shell cross-checks. For file edits or unapproved tools, use built-in tools directly.\n";
 
 pub fn client_rules_path(
     client: ClientKind,

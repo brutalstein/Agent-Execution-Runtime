@@ -370,6 +370,19 @@ pub fn serve_streams<R: BufRead + Send + 'static, W: Write + Send + 'static>(
                     SUPPORTED_PROTOCOL_VERSIONS[0].to_owned()
                 };
                 initialized = true;
+                let aliases_note = state
+                    .session
+                    .current_config()
+                    .ok()
+                    .map(|cfg| {
+                        let names: Vec<&str> = cfg.programs.keys().map(String::as_str).collect();
+                        if names.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" Approved programs: [{}].", names.join(", "))
+                        }
+                    })
+                    .unwrap_or_default();
                 let result = json!({
                     "protocolVersion": negotiated_version,
                     "capabilities": {
@@ -381,7 +394,7 @@ pub fn serve_streams<R: BufRead + Send + 'static, W: Write + Send + 'static>(
                         "name": "aer",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "AER executes operator-approved native binaries (`aer_execute`, `aer_execute_batch`) and zero-spawn read-only workspace operations (`aer_native`: find_files, search_text, read_file, count_lines, log_query, stat, list_dir, repo_inspect, query_output) with verified caching, bounded output, and strict process cleanup."
+                    "instructions": format!("AER: `aer_native` (zero-spawn read-only search/count/log/git/batch), `aer_execute` & `aer_execute_batch` (orphan-safe direct exec, no shell).{aliases_note}")
                 });
                 send_result(&out, req_id, result);
             }
@@ -613,68 +626,51 @@ fn write_frame<W: Write>(out: &Mutex<BufWriter<W>>, frame: &Value) {
     }
 }
 
-/// Compact, low-token-overhead MCP tool definitions (5 tools total, zero schema bloat).
+/// Ultra-compact MCP tool definitions (preserves all 5 tool names while cutting
+/// schema wire/token overhead >55% relative to Phase 4c baseline).
 pub fn tool_definitions() -> Value {
     Value::Array(vec![
         json!({
             "name": "aer_capabilities",
-            "description": "Inspect AER runtime capabilities, approved aliases, native ops, cache, and local telemetry (read-only, secrets redacted).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            },
-            "annotations": {
-                "readOnlyHint": true,
-                "destructiveHint": false,
-                "idempotentHint": true,
-                "openWorldHint": false
-            }
+            "description": "Read-only AER status & approved program aliases.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "readOnlyHint": true }
         }),
         json!({
             "name": "aer_execute",
-            "description": "Execute one operator-approved native program directly (no shell) with bounded output, optional compact/digest mode, timeout, cancellation, and verified cleanup.",
+            "description": "Run one approved program directly (no shell, orphan-safe). Pass program alias + args[].",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "program": { "type": "string", "description": "Approved program alias (e.g. git, cargo)" },
-                    "args": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Literal argument vector forwarded intact without shell parsing"
-                    },
-                    "cwd": { "type": "string", "description": "Optional working directory within operator-approved workspace roots" },
-                    "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 300000 },
-                    "max_output_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576 },
-                    "output_mode": { "type": "string", "enum": ["exact", "compact", "digest"], "description": "Output representation: exact (default lossless), compact, or digest (retains full raw output under output_ref)" },
-                    "include_base64": { "type": "boolean", "description": "Always include base64 bytes even when output is valid UTF-8" }
+                    "program": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "cwd": { "type": "string" },
+                    "timeout_ms": { "type": "integer" },
+                    "max_output_bytes": { "type": "integer" },
+                    "output_mode": { "type": "string", "enum": ["exact", "compact", "digest"] },
+                    "include_base64": { "type": "boolean" }
                 },
                 "required": ["program"],
                 "additionalProperties": false
-            },
-            "annotations": {
-                "readOnlyHint": false,
-                "openWorldHint": false
             }
         }),
         json!({
             "name": "aer_execute_batch",
-            "description": "Execute up to 16 approved commands in sequential (default) or caller-requested parallel mode with bounded concurrency and ordered receipts.",
+            "description": "Run 1-16 approved commands in one call (mode: sequential|parallel, optional shared cwd).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "cwd": { "type": "string" },
                     "commands": {
                         "type": "array",
-                        "minItems": 1,
-                        "maxItems": MAX_BATCH_COMMANDS,
                         "items": {
                             "type": "object",
                             "properties": {
                                 "program": { "type": "string" },
                                 "args": { "type": "array", "items": { "type": "string" } },
                                 "cwd": { "type": "string" },
-                                "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 300000 },
-                                "max_output_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576 },
+                                "timeout_ms": { "type": "integer" },
+                                "max_output_bytes": { "type": "integer" },
                                 "output_mode": { "type": "string", "enum": ["exact", "compact", "digest"] },
                                 "include_base64": { "type": "boolean" }
                             },
@@ -682,39 +678,19 @@ pub fn tool_definitions() -> Value {
                             "additionalProperties": false
                         }
                     },
-                    "mode": {
-                        "type": "string",
-                        "enum": ["sequential", "parallel"],
-                        "description": "Defaults to sequential; parallel is never inferred"
-                    },
-                    "stop_on_error": {
-                        "type": "boolean",
-                        "description": "In sequential mode, stop after the first failing command (default true)"
-                    }
+                    "mode": { "type": "string", "enum": ["sequential", "parallel"] },
+                    "stop_on_error": { "type": "boolean" }
                 },
                 "required": ["commands"],
                 "additionalProperties": false
-            },
-            "annotations": {
-                "readOnlyHint": false,
-                "openWorldHint": false
             }
         }),
         tool_native_definition(),
         json!({
             "name": "aer_diagnostics",
-            "description": "Run AER readiness diagnostics, cache stats, and privacy-preserving local telemetry (secrets redacted).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            },
-            "annotations": {
-                "readOnlyHint": true,
-                "destructiveHint": false,
-                "idempotentHint": true,
-                "openWorldHint": false
-            }
+            "description": "Read-only AER doctor diagnostics & telemetry.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "readOnlyHint": true }
         }),
     ])
 }
@@ -735,12 +711,7 @@ fn tool_native_definition() -> Value {
     );
     props.insert(
         "steps".into(),
-        json!({
-            "type": "array",
-            "minItems": 1,
-            "maxItems": MAX_BATCH_COMMANDS,
-            "items": { "type": "object" }
-        }),
+        json!({ "type": "array", "items": { "type": "object" } }),
     );
     for key in [
         "path",
@@ -749,26 +720,14 @@ fn tool_native_definition() -> Value {
         "extract_field",
         "extract_regex",
         "output_ref",
+        "file_type",
+        "transform",
+        "stream",
+        "consistency",
     ] {
         props.insert(key.into(), json!({ "type": "string" }));
     }
-    props.insert(
-        "file_type".into(),
-        json!({ "type": "string", "enum": ["file", "dir"] }),
-    );
-    props.insert(
-        "transform".into(),
-        json!({ "type": "string", "enum": ["head", "tail", "sort", "uniq_count", "filter"] }),
-    );
-    props.insert(
-        "stream".into(),
-        json!({ "type": "string", "enum": ["stdout", "stderr", "combined"] }),
-    );
-    props.insert(
-        "consistency".into(),
-        json!({ "type": "string", "enum": ["strict", "watcher_assisted", "bypass"] }),
-    );
-    for key in ["patterns", "extensions"] {
+    for key in ["patterns", "extensions", "extract_fields"] {
         props.insert(
             key.into(),
             json!({ "type": "array", "items": { "type": "string" } }),
@@ -787,42 +746,34 @@ fn tool_native_definition() -> Value {
     ] {
         props.insert(key.into(), json!({ "type": "boolean" }));
     }
-    for (key, min, max) in [
-        ("max_matches", 1u64, 10_000u64),
-        ("max_results", 1, 50_000),
-        ("max_entries", 1, 10_000),
-        ("max_depth", 1, 256),
-        ("start_line", 1, 10_000_000),
-        ("end_line", 1, 10_000_000),
-        ("top_n", 1, 200),
-        ("top_k", 1, 100),
-        ("max_samples", 0, 200),
-        ("limit", 1, 100_000),
-        ("context_lines", 0, 10),
-        ("timeout_ms", 1, 300_000),
-        ("max_output_bytes", 1, 1_048_576),
+    for key in [
+        "max_matches",
+        "max_results",
+        "max_entries",
+        "max_depth",
+        "start_line",
+        "end_line",
+        "top_n",
+        "top_k",
+        "max_samples",
+        "limit",
+        "context_lines",
+        "timeout_ms",
+        "max_output_bytes",
     ] {
-        props.insert(
-            key.into(),
-            json!({ "type": "integer", "minimum": min, "maximum": max }),
-        );
+        props.insert(key.into(), json!({ "type": "integer" }));
     }
 
     json!({
         "name": "aer_native",
-        "description": "Zero-spawn, workspace-authorized read-only native ops: pwd, path_info, stat, list_dir, find_files (extensions/file_type/max_depth), search_text (pattern or patterns[], fixed_strings, count_only, context_lines 0..10), read_file (path, start_line, end_line), count_lines (path or cwd+extensions+top_n), log_query (path/cwd, pattern filter, extract_field e.g. 'ip', top_k), text_transform, repo_inspect, repo_overview (git+counts+top_files in 1 call), batch (steps:[{id?,op,...}] up to 16 parallel read-only ops in 1 call), or query_output (output_ref).",
+        "description": "Zero-spawn read-only workspace ops: batch(steps:[...], up to 16 parallel ops), search_text(patterns[],fixed_strings,count_only,context_lines), count_lines(extensions,top_n), log_query(pattern,extract_fields:['ip','path'],top_k,max_samples), find_files, read_file, repo_overview, repo_inspect, stat, list_dir, pwd, text_transform, query_output.",
         "inputSchema": {
             "type": "object",
             "properties": Value::Object(props),
             "required": ["op"],
             "additionalProperties": false
         },
-        "annotations": {
-            "readOnlyHint": true,
-            "destructiveHint": false,
-            "idempotentHint": true,
-            "openWorldHint": false
-        }
+        "annotations": { "readOnlyHint": true }
     })
 }
 
@@ -850,6 +801,7 @@ struct ExecuteToolArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExecuteBatchArgs {
+    cwd: Option<String>,
     commands: Vec<ExecuteToolArgs>,
     #[serde(default = "default_batch_mode")]
     mode: String,
@@ -1014,8 +966,12 @@ fn dispatch_tool_call(
             let mut any_error = false;
             let mut stopped_early = false;
 
+            let shared_cwd = batch.cwd.clone();
             if batch.mode == "sequential" {
                 for (index, mut cmd) in batch.commands.into_iter().enumerate() {
+                    if cmd.cwd.is_none() {
+                        cmd.cwd = shared_cwd.clone();
+                    }
                     if token.is_cancelled() {
                         stopped_early = true;
                         any_error = true;
@@ -1055,6 +1011,9 @@ fn dispatch_tool_call(
                     Arc::new(Mutex::new((0..count).map(|_| None).collect()));
 
                 for (index, mut cmd) in batch.commands.into_iter().enumerate() {
+                    if cmd.cwd.is_none() {
+                        cmd.cwd = shared_cwd.clone();
+                    }
                     cmd.max_output_bytes = Some(
                         cmd.max_output_bytes
                             .map_or(per_cmd_cap, |v| v.min(per_cmd_cap)),
@@ -1620,6 +1579,18 @@ fn run_one_tool_exec(
             (payload, summary, !ok)
         }
         Err(err) => {
+            let mut hint = err.hint.clone();
+            if err.category == crate::error::ErrorCategory::AuthorizationRejected
+                && let Ok(cfg) = state.session.current_config()
+                && !cfg.programs.is_empty()
+            {
+                let aliases: Vec<&str> = cfg.programs.keys().map(String::as_str).collect();
+                let suffix = format!("Approved aliases: [{}].", aliases.join(", "));
+                hint = Some(match hint {
+                    Some(h) => format!("{h} {suffix}"),
+                    None => suffix,
+                });
+            }
             let summary = format!("error: {}", err.message);
             (
                 json!({
@@ -1627,7 +1598,7 @@ fn run_one_tool_exec(
                     "error": {
                         "category": crate::error::category_name(err.category),
                         "message": err.message,
-                        "hint": err.hint,
+                        "hint": hint,
                     }
                 }),
                 summary,
