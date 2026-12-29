@@ -213,16 +213,17 @@ impl FileStamp {
         } else {
             3
         };
-        let platform_id = platform_file_id(&meta);
+        let (platform_id, change_time_racy_or_unreliable) = platform_file_id_and_racy(path, &meta);
 
-        let is_racy = match modified {
-            None => true,
-            Some(m) => match SystemTime::now().duration_since(m) {
-                Ok(age) => age <= RACY_MTIME_WINDOW,
-                // Future timestamp (clock skew) is treated as racy.
-                Err(_) => true,
-            },
-        };
+        let is_racy = change_time_racy_or_unreliable
+            || match modified {
+                None => true,
+                Some(m) => match SystemTime::now().duration_since(m) {
+                    Ok(age) => age <= RACY_MTIME_WINDOW,
+                    // Future timestamp (clock skew) is treated as racy.
+                    Err(_) => true,
+                },
+            };
 
         let content_hash = if file_type_tag == 1
             && len <= MAX_RACY_HASH_BYTES
@@ -292,29 +293,62 @@ impl FileStamp {
     }
 }
 
-fn platform_file_id(meta: &fs::Metadata) -> PlatformFileId {
+fn platform_file_id_and_racy(path: &Path, meta: &fs::Metadata) -> (PlatformFileId, bool) {
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        PlatformFileId {
-            a: u64::from(meta.file_attributes()),
-            b: meta.creation_time(),
-            c: meta.last_write_time(),
+        let _ = meta;
+        if let Some(ws) = aer_backend_windows::file_identity::query_file_change_stamp(path) {
+            let ct_ns = ws.change_time_unix_ns();
+            let now_ns = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let ct_racy = !ws.change_time_reliable
+                || ct_ns <= 0
+                || (ct_ns as u128) > now_ns
+                || now_ns.saturating_sub(ct_ns as u128) <= RACY_MTIME_WINDOW.as_nanos();
+            (
+                PlatformFileId {
+                    a: ws.volume_serial,
+                    b: ws.file_id_lo ^ ws.file_id_hi.rotate_left(17),
+                    c: (ws.change_time_100ns as u64) ^ (u64::from(ws.file_attributes) << 32),
+                },
+                ct_racy,
+            )
+        } else {
+            (PlatformFileId { a: 0, b: 0, c: 0 }, true)
         }
     }
     #[cfg(unix)]
     {
+        let _ = path;
         use std::os::unix::fs::MetadataExt;
-        PlatformFileId {
-            a: meta.dev(),
-            b: meta.ino(),
-            c: ((meta.ctime() as u64) << 16) ^ (meta.ctime_nsec() as u64) ^ u64::from(meta.mode()),
-        }
+        let ctime_sec = meta.ctime();
+        let ctime_ns = i128::from(ctime_sec)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(i128::from(meta.ctime_nsec()));
+        let now_ns = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let reliable = meta.dev() != 0 && meta.ino() != 0 && ctime_sec > 0;
+        let ct_racy = !reliable
+            || ctime_ns <= 0
+            || (ctime_ns as u128) > now_ns
+            || now_ns.saturating_sub(ctime_ns as u128) <= RACY_MTIME_WINDOW.as_nanos();
+        (
+            PlatformFileId {
+                a: meta.dev(),
+                b: meta.ino(),
+                c: ((ctime_sec as u64) << 16) ^ (meta.ctime_nsec() as u64) ^ u64::from(meta.mode()),
+            },
+            ct_racy,
+        )
     }
     #[cfg(not(any(windows, unix)))]
     {
-        let _ = meta;
-        PlatformFileId { a: 0, b: 0, c: 0 }
+        let _ = (path, meta);
+        (PlatformFileId { a: 0, b: 0, c: 0 }, true)
     }
 }
 

@@ -31,6 +31,7 @@ use crate::{
     config::OperatorConfig,
     error::{CliError, ErrorCategory},
     native_ops::WorkspaceGuard,
+    persistent_index::FileChangeStamp,
 };
 
 /// Default upper bound on simultaneous in-flight executions per session.
@@ -45,15 +46,9 @@ struct FileFingerprint {
     len: u64,
     modified: Option<SystemTime>,
     created: Option<SystemTime>,
+    change_stamp: Option<FileChangeStamp>,
     digest: [u8; 32],
 }
-
-/// Metadata-only fast check window for large executables (mirrors Git's racy-index guard):
-/// if an executable's `(len, modified, created)` and parent directory mtime are unchanged
-/// AND `modified` is strictly older than 2 seconds, skip the 80 KiB SHA-256 re-read on
-/// warm calls. Any metadata change, parent-dir change, or modification within 2 seconds
-/// triggers full SHA-256 verification.
-const EXE_RACY_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ExeRecord {
@@ -99,10 +94,12 @@ impl FileFingerprint {
             hasher.update(&buf[..n]);
         }
         let digest: [u8; 32] = hasher.finalize().into();
+        let change_stamp = FileChangeStamp::query(path);
         Ok(Self {
             len: meta.len(),
             modified: meta.modified().ok(),
             created: meta.created().ok(),
+            change_stamp,
             digest,
         })
     }
@@ -143,10 +140,12 @@ impl FileFingerprint {
             hasher.update(&tail[..n]);
         }
 
+        let change_stamp = FileChangeStamp::query(path);
         Some(Self {
             len,
             modified: meta.modified().ok(),
             created: meta.created().ok(),
+            change_stamp,
             digest: hasher.finalize().into(),
         })
     }
@@ -260,31 +259,19 @@ impl SessionSnapshot {
         let Some(expected) = self.exe_fingerprints.get(alias).copied().flatten() else {
             return false;
         };
-        // Fast metadata + racy-window check avoids re-reading 80 KiB + SHA-256
-        // of unchanged executables on every warm call while preserving full SHA-256
-        // verification on any metadata change, parent-directory change, or recent write.
-        if let Ok(meta) = std::fs::metadata(&prog.executable) {
-            let cur_len = meta.len();
-            let cur_mod = meta.modified().ok();
-            let cur_cre = meta.created().ok();
+        // Fast reliable-stamp check avoids re-reading 80 KiB + SHA-256 of unchanged
+        // executables on every warm call while catching same-size timestamp-preserving
+        // overwrites via NTFS ChangeTime / POSIX ctime + file identity.
+        if let Some(prev_stamp) = expected.fp.change_stamp
+            && let Some(live_stamp) = FileChangeStamp::query(&prog.executable)
+            && prev_stamp.strictly_matches(&live_stamp)
+        {
             let cur_parent_mod = prog
                 .executable
                 .parent()
                 .and_then(|p| std::fs::metadata(p).ok())
                 .and_then(|m| m.modified().ok());
-            let is_racy = match cur_mod {
-                None => true,
-                Some(m) => match SystemTime::now().duration_since(m) {
-                    Ok(age) => age <= EXE_RACY_WINDOW,
-                    Err(_) => true,
-                },
-            };
-            if !is_racy
-                && cur_len == expected.fp.len
-                && cur_mod == expected.fp.modified
-                && cur_cre == expected.fp.created
-                && cur_parent_mod == expected.parent_modified
-            {
+            if cur_parent_mod == expected.parent_modified {
                 return true;
             }
         }
@@ -542,33 +529,21 @@ impl WarmSession {
         };
 
         // Fast path: avoid re-reading and SHA-256 hashing `config.toml` on every
-        // warm call when file metadata matches and is outside the 2-second racy window.
-        if let Ok(meta) = std::fs::metadata(path)
-            && let Ok(guard) = self.snapshot.read()
+        // warm call ONLY when reliable OS identity + change timestamp strictly match
+        // outside the racy window. Any unreliable FS, racy window, or change falls back
+        // to full SHA-256 verification.
+        if let Ok(guard) = self.snapshot.read()
             && let Some(existing) = guard.as_ref()
             && let Some(prev_fp) = existing.config_fingerprint
+            && let Some(prev_stamp) = prev_fp.change_stamp
+            && let Some(live_stamp) = FileChangeStamp::query(path)
+            && prev_stamp.strictly_matches(&live_stamp)
+            && check_alias.is_none_or(|alias| {
+                !existing.config.programs.contains_key(alias)
+                    || existing.executable_unchanged(alias)
+            })
         {
-            let cur_len = meta.len();
-            let cur_mod = meta.modified().ok();
-            let cur_cre = meta.created().ok();
-            let is_racy = match cur_mod {
-                None => true,
-                Some(m) => match SystemTime::now().duration_since(m) {
-                    Ok(age) => age <= EXE_RACY_WINDOW,
-                    Err(_) => true,
-                },
-            };
-            if !is_racy
-                && cur_len == prev_fp.len
-                && cur_mod == prev_fp.modified
-                && cur_cre == prev_fp.created
-                && check_alias.is_none_or(|alias| {
-                    !existing.config.programs.contains_key(alias)
-                        || existing.executable_unchanged(alias)
-                })
-            {
-                return Ok(Arc::clone(existing));
-            }
+            return Ok(Arc::clone(existing));
         }
 
         let disk_fp = FileFingerprint::of_full(path)?;

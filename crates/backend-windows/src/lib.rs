@@ -6,6 +6,9 @@
 mod config;
 #[cfg(windows)]
 #[allow(unsafe_code)]
+pub mod file_identity;
+#[cfg(windows)]
+#[allow(unsafe_code)]
 mod native;
 
 #[cfg(windows)]

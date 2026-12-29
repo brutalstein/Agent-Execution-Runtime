@@ -41,8 +41,8 @@ use crate::{
     },
     error::{CliError, ErrorCategory},
     persistent_index::{
-        self, CandidateSet, ExtractedFileIndex, PersistentWorkspaceIndex, TrigramScratch,
-        collect_ignore_dep_records, extract_file_record, is_mtime_racy, mtime_to_ns,
+        self, CandidateSet, ExtractedFileIndex, FileChangeStamp, PersistentWorkspaceIndex,
+        TrigramScratch, collect_ignore_dep_records, extract_file_record,
     },
     planner::{PlanDecision, plan_native_decision},
 };
@@ -1073,6 +1073,7 @@ fn run_op_uncached(
             *respect_gitignore,
             *include_hidden,
             *top_n,
+            consistency,
             deadline,
             cancellation,
         ),
@@ -1132,6 +1133,7 @@ fn run_op_uncached(
             *respect_gitignore,
             *include_hidden,
             (*top_n).clamp(1, 50),
+            consistency,
             deadline,
             cancellation,
         ),
@@ -1936,35 +1938,38 @@ fn run_search_text(
                         return ignore::WalkState::Continue;
                     }
 
-                    // Strict persistent-index reconciliation: verify live OS metadata
-                    // before skipping any non-candidate file.
-                    let meta_opt = if disk_idx_ref.is_some() || build_disk_index || cfg!(windows) {
-                        dent.metadata().ok()
-                    } else {
-                        None
-                    };
+                    // Strict persistent-index reconciliation: verify live OS identity and
+                    // metadata change timestamp (`FileChangeStamp`) before skipping any
+                    // non-candidate file. Unreliable filesystems and racy/changed stamps
+                    // always fail closed to direct file reads.
+                    let mut live_stamp_opt: Option<FileChangeStamp> = None;
                     let mut rel_cached: Option<String> = None;
-                    if let (Some(idx), Some(mask), Some(meta)) = (
-                        disk_idx_ref.as_ref(),
-                        cand_mask_ref.as_ref(),
-                        meta_opt.as_ref(),
-                    ) {
+                    if let (Some(idx), Some(mask)) = (disk_idx_ref.as_ref(), cand_mask_ref.as_ref())
+                    {
                         let rel = rel_display(path, &target_arc);
-                        let mtime = meta.modified().ok();
-                        if !is_mtime_racy(mtime)
-                            && let Some((doc_id, rec)) = idx.lookup_file(&rel)
-                            && rec.size == meta.len()
-                            && rec.mtime_ns == mtime_to_ns(mtime)
+                        if let Some((doc_id, rec)) = idx.lookup_file(&rel)
                             && !rec.is_always_scan()
                             && !mask.get(doc_id).copied().unwrap_or(true)
                         {
-                            files_scanned.fetch_add(1, Ordering::Relaxed);
-                            return ignore::WalkState::Continue;
+                            let live = FileChangeStamp::query(path);
+                            if let Some(live_s) = live
+                                && rec.stamp.strictly_matches(&live_s)
+                            {
+                                files_scanned.fetch_add(1, Ordering::Relaxed);
+                                return ignore::WalkState::Continue;
+                            }
+                            live_stamp_opt = live;
                         }
                         rel_cached = Some(rel);
                     }
 
-                    let hint_len = meta_opt.as_ref().map(|m| m.len());
+                    let hint_len = live_stamp_opt.map(|s| s.size).or_else(|| {
+                        if cfg!(windows) {
+                            dent.metadata().ok().map(|m| m.len())
+                        } else {
+                            None
+                        }
+                    });
                     let Ok(Some(n)) = read_sized_into_scratch(path, hint_len, &mut scratch) else {
                         return ignore::WalkState::Continue;
                     };
@@ -1976,15 +1981,13 @@ fn run_search_text(
                         let rel = rel_cached
                             .get_or_insert_with(|| rel_display(path, &target_arc))
                             .clone();
-                        let (sz, mt_ns) = match meta_opt.as_ref() {
-                            Some(m) => (m.len(), mtime_to_ns(m.modified().ok())),
-                            None => (n as u64, 0),
-                        };
+                        let stamp = live_stamp_opt
+                            .or_else(|| FileChangeStamp::query(path))
+                            .unwrap_or_else(|| FileChangeStamp::unreliable(n as u64, 0));
                         flusher.disk_recs.push(extract_file_record(
                             rel,
                             raw,
-                            sz,
-                            mt_ns,
+                            stamp,
                             &mut tri_scratch,
                         ));
                     }
@@ -2276,6 +2279,7 @@ fn run_count_lines(
     respect_gitignore: bool,
     include_hidden: bool,
     top_n: Option<usize>,
+    consistency: CacheConsistencyMode,
     deadline: Instant,
     cancellation: &CancellationToken,
 ) -> Result<(CachedNativePayload, Vec<PathBuf>), CliError> {
@@ -2326,7 +2330,9 @@ fn run_count_lines(
         .threads(optimal_walk_threads());
 
     let loaded_disk_index: Option<Arc<PersistentWorkspaceIndex>> =
-        if persistent_index::persistent_index_enabled() {
+        if persistent_index::persistent_index_enabled()
+            && consistency != CacheConsistencyMode::Bypass
+        {
             persistent_index::load_index(target, respect_gitignore, include_hidden)
                 .filter(|idx| idx.ignore_deps_valid(target))
                 .map(Arc::new)
@@ -2393,34 +2399,38 @@ fn run_count_lines(
             if !has_matching_ext(path, &exts_arc) {
                 return ignore::WalkState::Continue;
             }
-            let meta_opt = if disk_idx_ref.is_some() || cfg!(windows) {
-                dent.metadata().ok()
-            } else {
-                None
-            };
+            let mut live_stamp_opt: Option<FileChangeStamp> = None;
             let mut rel_cached: Option<String> = None;
-            if let (Some(idx), Some(meta)) = (disk_idx_ref.as_ref(), meta_opt.as_ref()) {
+            if let Some(idx) = disk_idx_ref.as_ref() {
                 let rel = rel_display(path, &target_arc);
-                let mtime = meta.modified().ok();
-                if !is_mtime_racy(mtime)
-                    && let Some((_, rec)) = idx.lookup_file(&rel)
-                    && rec.size == meta.len()
-                    && rec.mtime_ns == mtime_to_ns(mtime)
+                if let Some((_, rec)) = idx.lookup_file(&rel)
                     && rec.has_line_count()
                 {
-                    let lines = rec.line_count as usize;
-                    let n = meta.len() as usize;
-                    total_lines.fetch_add(lines, Ordering::Relaxed);
-                    total_bytes.fetch_add(n, Ordering::Relaxed);
-                    files_scanned.fetch_add(1, Ordering::Relaxed);
-                    if top_n.is_some() {
-                        flusher.local.push((rel, lines, n));
+                    let live = FileChangeStamp::query(path);
+                    if let Some(live_s) = live
+                        && rec.stamp.strictly_matches(&live_s)
+                    {
+                        let lines = rec.line_count as usize;
+                        let n = live_s.size as usize;
+                        total_lines.fetch_add(lines, Ordering::Relaxed);
+                        total_bytes.fetch_add(n, Ordering::Relaxed);
+                        files_scanned.fetch_add(1, Ordering::Relaxed);
+                        if top_n.is_some() {
+                            flusher.local.push((rel, lines, n));
+                        }
+                        return ignore::WalkState::Continue;
                     }
-                    return ignore::WalkState::Continue;
+                    live_stamp_opt = live;
                 }
                 rel_cached = Some(rel);
             }
-            let hint_len = meta_opt.as_ref().map(|m| m.len());
+            let hint_len = live_stamp_opt.map(|s| s.size).or_else(|| {
+                if cfg!(windows) {
+                    dent.metadata().ok().map(|m| m.len())
+                } else {
+                    None
+                }
+            });
             let n = match read_sized_into_scratch(path, hint_len, &mut scratch) {
                 Ok(Some(n)) => n,
                 Ok(None) if hint_len == Some(0) => 0,
@@ -2988,6 +2998,7 @@ fn run_repo_overview(
     respect_gitignore: bool,
     include_hidden: bool,
     top_n: usize,
+    consistency: CacheConsistencyMode,
     deadline: Instant,
     cancellation: &CancellationToken,
 ) -> Result<(CachedNativePayload, Vec<PathBuf>), CliError> {
@@ -2999,6 +3010,7 @@ fn run_repo_overview(
         respect_gitignore,
         include_hidden,
         Some(top_n),
+        consistency,
         deadline,
         cancellation,
     )?;

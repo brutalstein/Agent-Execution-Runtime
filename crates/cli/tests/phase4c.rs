@@ -346,13 +346,13 @@ fn persistent_index_restart_strict_reconciliation_corruption_and_racy_edits() {
     let mut recs = Vec::new();
     for i in 0..40 {
         let rel = format!("m_{i:02}.rs");
-        let raw = fs::read(ws.join(&rel)).unwrap();
-        let meta = fs::metadata(ws.join(&rel)).unwrap();
+        let full = ws.join(&rel);
+        let raw = fs::read(&full).unwrap();
+        let stamp = persistent_index::FileChangeStamp::query(&full).unwrap();
         recs.push(persistent_index::extract_file_record(
             rel,
             &raw,
-            meta.len(),
-            persistent_index::mtime_to_ns(meta.modified().ok()),
+            stamp,
             &mut scratch,
         ));
     }
