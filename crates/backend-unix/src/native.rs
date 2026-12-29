@@ -474,11 +474,18 @@ mod tests {
             None
         };
         #[cfg(target_os = "macos")]
-        assert_eq!(errno, Some(libc::EPERM), "expected Darwin zombie-only group");
+        assert_eq!(
+            errno,
+            Some(libc::EPERM),
+            "expected Darwin zombie-only group"
+        );
         #[cfg(target_os = "linux")]
         assert!(probe == 0 || errno == Some(libc::ESRCH));
         root.signal_group().unwrap();
-        let status = root.reap().unwrap().expect("observed root must be waitable");
+        let status = root
+            .reap()
+            .unwrap()
+            .expect("observed root must be waitable");
         assert_eq!(status.code(), Some(0));
         assert!(root.group_absent(), "group must be absent after reaping");
     }

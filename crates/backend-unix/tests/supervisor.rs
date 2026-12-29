@@ -304,7 +304,9 @@ fn repeated_short_exits_preserve_status_and_backend_reusability() {
     let mut runtime = Runtime::new(backend(&workspace), policy());
     let token = CancellationToken::default();
     for i in 0..32 {
-        let result = runtime.execute(request(&["exit"], 1000, 64), &token).unwrap();
+        let result = runtime
+            .execute(request(&["exit"], 1000, 64), &token)
+            .unwrap();
         assert_eq!(
             result.outcome(),
             Outcome::Terminated(Termination::Exited(ExitReason::Code(7))),
