@@ -100,39 +100,45 @@ fn open_sequential(path: &Path) -> std::io::Result<File> {
 /// (e.g. from zero-syscall `DirEntry::metadata()` on Windows `WIN32_FIND_DATAW`),
 /// issues a single `ReadFile` syscall instead of `read_to_end()`'s extra EOF probe.
 /// Returns `Ok(Some(n))` on success, `Ok(None)` if empty or exceeding `MAX_NATIVE_FILE_BYTES`.
-fn read_sized_into_scratch(
+/// Single-open variant of [`read_sized_into_scratch`] that also captures
+/// `FileChangeStamp` from the SAME open `File` handle when `need_stamp` is true,
+/// eliminating 1 redundant `CreateFileW` / `stat` syscall per file during index build.
+fn read_sized_and_stamp_into_scratch(
     path: &Path,
     hint_len: Option<u64>,
     scratch: &mut Vec<u8>,
-) -> std::io::Result<Option<usize>> {
+    need_stamp: bool,
+) -> std::io::Result<Option<(usize, Option<FileChangeStamp>)>> {
     if let Some(len) = hint_len
         && (len == 0 || len > MAX_NATIVE_FILE_BYTES)
     {
         return Ok(None);
     }
     let mut file = open_sequential(path)?;
+    let stamp = if need_stamp {
+        FileChangeStamp::query_file(&file)
+    } else {
+        None
+    };
     scratch.clear();
     if let Some(len) = hint_len {
         let target = len as usize;
-        // Allocate `target + 1` so we detect files that grew concurrently in 1 read.
         scratch.resize(target + 1, 0);
         let mut filled = 0usize;
         loop {
             let n = file.read(&mut scratch[filled..])?;
             if n == 0 {
                 scratch.truncate(filled);
-                return Ok((filled > 0).then_some(filled));
+                return Ok((filled > 0).then_some((filled, stamp)));
             }
             filled += n;
             if filled <= target {
                 if filled == target {
-                    // Exact match to OS-reported size: single-syscall fast path!
                     scratch.truncate(filled);
-                    return Ok(Some(filled));
+                    return Ok(Some((filled, stamp)));
                 }
                 continue;
             }
-            // File grew past `hint_len`: continue safely up to MAX_NATIVE_FILE_BYTES + 1.
             let remaining_cap = (MAX_NATIVE_FILE_BYTES as usize)
                 .saturating_add(1)
                 .saturating_sub(filled);
@@ -144,14 +150,22 @@ fn read_sized_into_scratch(
             if total == 0 || (total as u64) > MAX_NATIVE_FILE_BYTES {
                 return Ok(None);
             }
-            return Ok(Some(total));
+            return Ok(Some((total, stamp)));
         }
     }
     let n = file.take(MAX_NATIVE_FILE_BYTES + 1).read_to_end(scratch)?;
     if n == 0 || (n as u64) > MAX_NATIVE_FILE_BYTES {
         return Ok(None);
     }
-    Ok(Some(n))
+    Ok(Some((n, stamp)))
+}
+
+fn read_sized_into_scratch(
+    path: &Path,
+    hint_len: Option<u64>,
+    scratch: &mut Vec<u8>,
+) -> std::io::Result<Option<usize>> {
+    Ok(read_sized_and_stamp_into_scratch(path, hint_len, scratch, false)?.map(|(n, _)| n))
 }
 
 /// Explicit capability declaration for each native operation.
@@ -1976,7 +1990,13 @@ fn run_search_text(
                             None
                         }
                     });
-                    let Ok(Some(n)) = read_sized_into_scratch(path, hint_len, &mut scratch) else {
+                    let need_handle_stamp = build_disk_index && live_stamp_opt.is_none();
+                    let Ok(Some((n, handle_stamp))) = read_sized_and_stamp_into_scratch(
+                        path,
+                        hint_len,
+                        &mut scratch,
+                        need_handle_stamp,
+                    ) else {
                         return ignore::WalkState::Continue;
                     };
                     files_scanned.fetch_add(1, Ordering::Relaxed);
@@ -1988,7 +2008,7 @@ fn run_search_text(
                             .get_or_insert_with(|| rel_display(path, &target_arc))
                             .clone();
                         let stamp = live_stamp_opt
-                            .or_else(|| FileChangeStamp::query(path))
+                            .or(handle_stamp)
                             .unwrap_or_else(|| FileChangeStamp::unreliable(n as u64, 0));
                         flusher.disk_recs.push(extract_file_record(
                             rel,

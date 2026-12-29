@@ -76,6 +76,55 @@ pub struct FileChangeStamp {
 }
 
 impl FileChangeStamp {
+    /// Query current OS file identity and metadata change stamp directly from an
+    /// already-open `fs::File` handle (zero redundant open syscall).
+    pub fn query_file(file: &fs::File) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            let ws = aer_backend_windows::file_identity::query_file_change_stamp_from_file(file)?;
+            Some(Self {
+                volume_id: ws.volume_serial,
+                file_id_lo: ws.file_id_lo,
+                file_id_hi: ws.file_id_hi,
+                change_time_ns: ws.change_time_unix_ns(),
+                mtime_ns: ws.last_write_unix_ns(),
+                size: ws.file_size,
+                attr_or_mode: ws.file_attributes,
+                reliable: ws.change_time_reliable,
+            })
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata().ok()?;
+            let ctime_sec = meta.ctime();
+            let ctime_nsec = meta.ctime_nsec();
+            let ctime_ns = i128::from(ctime_sec)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(i128::from(ctime_nsec));
+            let mtime_ns = mtime_to_ns(meta.modified().ok());
+            let reliable = meta.dev() != 0 && meta.ino() != 0 && ctime_sec > 0;
+            Some(Self {
+                volume_id: meta.dev(),
+                file_id_lo: meta.ino(),
+                file_id_hi: 0,
+                change_time_ns: ctime_ns,
+                mtime_ns,
+                size: meta.len(),
+                attr_or_mode: meta.mode(),
+                reliable,
+            })
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let meta = file.metadata().ok()?;
+            Some(Self::unreliable(
+                meta.len(),
+                mtime_to_ns(meta.modified().ok()),
+            ))
+        }
+    }
+
     /// Query current OS file identity and metadata change stamp.
     pub fn query(path: &Path) -> Option<Self> {
         #[cfg(windows)]
@@ -503,7 +552,8 @@ impl PersistentWorkspaceIndex {
         extracted.sort_by(|a, b| a.record.rel_path.cmp(&b.record.rel_path));
         let mut files = Vec::with_capacity(extracted.len());
         let mut by_rel_path = HashMap::with_capacity(extracted.len());
-        let mut inverted: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut inverted: HashMap<u32, Vec<u32>> =
+            HashMap::with_capacity(extracted.len().saturating_mul(16).min(65_536));
 
         for (doc_id, item) in extracted.into_iter().enumerate() {
             let doc_u32 = doc_id as u32;
@@ -518,7 +568,8 @@ impl PersistentWorkspaceIndex {
         sorted_tris.sort_unstable_by_key(|(tri, _)| *tri);
 
         let mut trigram_dict = Vec::with_capacity(sorted_tris.len());
-        let mut postings_blob = Vec::new();
+        let mut postings_blob =
+            Vec::with_capacity(files.len().saturating_mul(128).min(4 * 1024 * 1024));
         for (tri, docs) in sorted_tris {
             let offset = postings_blob.len() as u32;
             let mut prev = 0u32;

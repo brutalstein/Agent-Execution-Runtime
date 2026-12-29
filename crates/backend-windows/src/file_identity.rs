@@ -76,7 +76,10 @@ fn to_wide_null(path: &Path) -> Vec<u16> {
     wide
 }
 
-fn volume_supports_reliable_change_time(handle: &OwnedHandle, volume_serial: u64) -> bool {
+fn volume_supports_reliable_change_time(
+    raw_handle: windows_sys::Win32::Foundation::HANDLE,
+    volume_serial: u64,
+) -> bool {
     static CACHE: OnceLock<Mutex<HashMap<u64, bool>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if volume_serial != 0
@@ -87,10 +90,10 @@ fn volume_supports_reliable_change_time(handle: &OwnedHandle, volume_serial: u64
     }
 
     let mut fs_name = [0u16; 64];
-    // SAFETY: `handle` is a valid open file handle; output buffers and lengths are valid.
+    // SAFETY: `raw_handle` is a valid open file handle; output buffers and lengths are valid.
     let ok = unsafe {
         GetVolumeInformationByHandleW(
-            handle.as_raw_handle(),
+            raw_handle,
             null_mut(),
             0,
             null_mut(),
@@ -120,34 +123,14 @@ fn volume_supports_reliable_change_time(handle: &OwnedHandle, volume_serial: u64
     reliable
 }
 
-/// Query handle-based file identity, NTFS/ReFS `ChangeTime`, `LastWriteTime`,
-/// `EndOfFile`, and filesystem capability without opening the file's data stream.
-pub fn query_file_change_stamp(path: &Path) -> Option<WindowsFileStamp> {
-    let wide = to_wide_null(path);
-    // SAFETY: `wide` is NUL-terminated UTF-16; returned handle is checked against
-    // `INVALID_HANDLE_VALUE` before wrapping in `OwnedHandle`.
-    let raw_handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            null_mut(),
-        )
-    };
-    if raw_handle == INVALID_HANDLE_VALUE || raw_handle.is_null() {
-        return None;
-    }
-    // SAFETY: `raw_handle` is a newly created valid Win32 handle owned exclusively here.
-    let handle = unsafe { OwnedHandle::from_raw_handle(raw_handle) };
-
+fn query_open_handle(
+    raw_handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Option<WindowsFileStamp> {
     let mut basic = MaybeUninit::<FILE_BASIC_INFO>::zeroed();
-    // SAFETY: `handle` is valid and `basic` has exact size `size_of::<FILE_BASIC_INFO>()`.
+    // SAFETY: `raw_handle` is valid and `basic` has exact size `size_of::<FILE_BASIC_INFO>()`.
     let ok_basic = unsafe {
         GetFileInformationByHandleEx(
-            handle.as_raw_handle(),
+            raw_handle,
             FileBasicInfo,
             basic.as_mut_ptr().cast::<c_void>(),
             size_of::<FILE_BASIC_INFO>() as u32,
@@ -160,10 +143,10 @@ pub fn query_file_change_stamp(path: &Path) -> Option<WindowsFileStamp> {
     let basic = unsafe { basic.assume_init() };
 
     let mut std_info = MaybeUninit::<FILE_STANDARD_INFO>::zeroed();
-    // SAFETY: `handle` is valid and `std_info` has exact size `size_of::<FILE_STANDARD_INFO>()`.
+    // SAFETY: `raw_handle` is valid and `std_info` has exact size `size_of::<FILE_STANDARD_INFO>()`.
     let ok_std = unsafe {
         GetFileInformationByHandleEx(
-            handle.as_raw_handle(),
+            raw_handle,
             FileStandardInfo,
             std_info.as_mut_ptr().cast::<c_void>(),
             size_of::<FILE_STANDARD_INFO>() as u32,
@@ -176,10 +159,10 @@ pub fn query_file_change_stamp(path: &Path) -> Option<WindowsFileStamp> {
     let std_info = unsafe { std_info.assume_init() };
 
     let mut id_info = MaybeUninit::<FILE_ID_INFO>::zeroed();
-    // SAFETY: `handle` is valid and `id_info` has exact size `size_of::<FILE_ID_INFO>()`.
+    // SAFETY: `raw_handle` is valid and `id_info` has exact size `size_of::<FILE_ID_INFO>()`.
     let ok_id = unsafe {
         GetFileInformationByHandleEx(
-            handle.as_raw_handle(),
+            raw_handle,
             FileIdInfo,
             id_info.as_mut_ptr().cast::<c_void>(),
             size_of::<FILE_ID_INFO>() as u32,
@@ -203,7 +186,7 @@ pub fn query_file_change_stamp(path: &Path) -> Option<WindowsFileStamp> {
 
     let change_time_reliable = has_id
         && basic.ChangeTime > 0
-        && volume_supports_reliable_change_time(&handle, volume_serial);
+        && volume_supports_reliable_change_time(raw_handle, volume_serial);
 
     Some(WindowsFileStamp {
         volume_serial,
@@ -215,6 +198,37 @@ pub fn query_file_change_stamp(path: &Path) -> Option<WindowsFileStamp> {
         file_attributes: basic.FileAttributes,
         change_time_reliable,
     })
+}
+
+/// Query handle-based file identity and NTFS/ReFS `ChangeTime` directly from an
+/// already-open `std::fs::File` handle (eliminates a redundant `CreateFileW` syscall).
+pub fn query_file_change_stamp_from_file(file: &std::fs::File) -> Option<WindowsFileStamp> {
+    query_open_handle(file.as_raw_handle())
+}
+
+/// Query handle-based file identity, NTFS/ReFS `ChangeTime`, `LastWriteTime`,
+/// `EndOfFile`, and filesystem capability without opening the file's data stream.
+pub fn query_file_change_stamp(path: &Path) -> Option<WindowsFileStamp> {
+    let wide = to_wide_null(path);
+    // SAFETY: `wide` is NUL-terminated UTF-16; returned handle is checked against
+    // `INVALID_HANDLE_VALUE` before wrapping in `OwnedHandle`.
+    let raw_handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            null_mut(),
+        )
+    };
+    if raw_handle == INVALID_HANDLE_VALUE || raw_handle.is_null() {
+        return None;
+    }
+    // SAFETY: `raw_handle` is a newly created valid Win32 handle owned exclusively here.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw_handle) };
+    query_open_handle(handle.as_raw_handle())
 }
 
 /// Atomically replace `dst` with `src` using `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`.
