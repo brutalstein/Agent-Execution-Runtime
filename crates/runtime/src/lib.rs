@@ -3,8 +3,13 @@
 //! service is provided by this milestone. Backend evidence must be verified.
 
 mod capture;
+mod evidence;
 
 pub use capture::{CaptureBuffer, CapturedOutput, InvalidCaptureLimit, Stream};
+pub use evidence::{
+    CleanupEvidence, ConfigStatus, ConfiguredResourceLimits, MetricObservation,
+    ObservedResourceMetrics, ResourceEvidence,
+};
 
 use std::{
     fmt,
@@ -40,7 +45,14 @@ pub struct ExecutionControl<'a> {
     cancellation: &'a CancellationToken,
 }
 
-impl ExecutionControl<'_> {
+impl<'a> ExecutionControl<'a> {
+    pub fn new(deadline: Instant, cancellation: &'a CancellationToken) -> Self {
+        Self {
+            deadline,
+            cancellation,
+        }
+    }
+
     pub fn deadline(&self) -> Instant {
         self.deadline
     }
@@ -106,6 +118,23 @@ pub enum BackendReport {
     },
 }
 
+/// Combined execution report and structured resource evidence returned by a
+/// backend implementation.
+#[derive(Debug)]
+pub struct BackendOutcome {
+    pub report: BackendReport,
+    pub resources: ResourceEvidence,
+}
+
+impl From<BackendReport> for BackendOutcome {
+    fn from(report: BackendReport) -> Self {
+        Self {
+            report,
+            resources: ResourceEvidence::not_requested(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Uncertainty {
     BackendIndeterminate,
@@ -164,7 +193,9 @@ pub struct Receipt {
     backend_id: &'static str,
     state: ExecutionState,
     outcome: Outcome,
+    cleanup: CleanupEvidence,
     output: Output,
+    resources: ResourceEvidence,
     elapsed: Duration,
     cancellation_requested: bool,
     deadline_elapsed: bool,
@@ -191,8 +222,16 @@ impl Receipt {
         self.outcome
     }
 
+    pub fn cleanup(&self) -> CleanupEvidence {
+        self.cleanup
+    }
+
     pub fn output(&self) -> &Output {
         &self.output
+    }
+
+    pub fn resources(&self) -> &ResourceEvidence {
+        &self.resources
     }
 
     pub fn elapsed(&self) -> Duration {
@@ -285,6 +324,12 @@ pub trait Backend {
         "unspecified"
     }
 
+    /// Operator-configured backend resource limits, if any, reported even when
+    /// execution stops before dispatch.
+    fn requested_resources(&self) -> Option<ConfiguredResourceLimits> {
+        None
+    }
+
     fn capabilities(&self) -> BackendCapabilities;
 
     /// Authorize the validated request against operator-controlled configuration.
@@ -295,6 +340,17 @@ pub trait Backend {
         request: &ValidatedRequest,
         control: &ExecutionControl<'_>,
     ) -> BackendReport;
+
+    /// Execute and return structured resource evidence alongside the portable
+    /// [`BackendReport`]. Backends that do not override this method report
+    /// [`ResourceEvidence::not_requested`].
+    fn execute_with_evidence(
+        &mut self,
+        request: &ValidatedRequest,
+        control: &ExecutionControl<'_>,
+    ) -> BackendOutcome {
+        BackendOutcome::from(self.execute(request, control))
+    }
 }
 
 /// One request at a time. Backend and policy are operator-supplied, never
@@ -350,19 +406,29 @@ impl<B: Backend> Runtime<B> {
             cancellation,
         };
 
-        let report = if control.is_cancelled() {
-            BackendReport::NotStarted(NotStarted::Cancelled)
+        let backend_outcome = if control.is_cancelled() {
+            BackendOutcome {
+                report: BackendReport::NotStarted(NotStarted::Cancelled),
+                resources: ResourceEvidence::requested_not_started(
+                    self.backend.requested_resources(),
+                ),
+            }
         } else if control.deadline_elapsed() {
-            BackendReport::NotStarted(NotStarted::DeadlineElapsed)
+            BackendOutcome {
+                report: BackendReport::NotStarted(NotStarted::DeadlineElapsed),
+                resources: ResourceEvidence::requested_not_started(
+                    self.backend.requested_resources(),
+                ),
+            }
         } else {
-            self.backend.execute(&request, &control)
+            self.backend.execute_with_evidence(&request, &control)
         };
 
         let returned = Instant::now();
         let cancellation_requested = control.is_cancelled();
         let deadline_elapsed = returned >= control.deadline();
-        let (outcome, output) = normalize(
-            report,
+        let (outcome, cleanup, output) = normalize(
+            backend_outcome.report,
             limits.output_bytes,
             cancellation_requested,
             deadline_elapsed,
@@ -373,7 +439,9 @@ impl<B: Backend> Runtime<B> {
             backend_id,
             state,
             outcome,
+            cleanup,
             output,
+            resources: backend_outcome.resources,
             elapsed: returned.saturating_duration_since(started),
             cancellation_requested,
             deadline_elapsed,
@@ -406,24 +474,34 @@ fn normalize(
     budget: usize,
     cancellation_requested: bool,
     deadline_elapsed: bool,
-) -> (Outcome, Output) {
-    let (mut outcome, output) = match report {
-        BackendReport::NotStarted(reason) => (Outcome::NotStarted(reason), Output::Unavailable),
+) -> (Outcome, CleanupEvidence, Output) {
+    let (mut outcome, mut cleanup, output) = match report {
+        BackendReport::NotStarted(reason) => (
+            Outcome::NotStarted(reason),
+            CleanupEvidence::NotApplicable,
+            Output::Unavailable,
+        ),
         BackendReport::Terminated {
             termination,
             cleanup: Cleanup::Confirmed,
             output,
-        } => (Outcome::Terminated(termination), output),
+        } => (
+            Outcome::Terminated(termination),
+            CleanupEvidence::Confirmed,
+            output,
+        ),
         BackendReport::Terminated {
             cleanup: Cleanup::Unconfirmed,
             output,
             ..
         } => (
             Outcome::Indeterminate(Uncertainty::CleanupUnconfirmed),
+            CleanupEvidence::Unconfirmed,
             output,
         ),
         BackendReport::Indeterminate { output } => (
             Outcome::Indeterminate(Uncertainty::BackendIndeterminate),
+            CleanupEvidence::Unconfirmed,
             output,
         ),
     };
@@ -431,6 +509,7 @@ fn normalize(
     if matches!(&output, Output::Captured(captured) if captured.retained_bytes() > budget) {
         return (
             Outcome::Indeterminate(Uncertainty::OutputBudgetViolated),
+            CleanupEvidence::Unconfirmed,
             Output::Unavailable,
         );
     }
@@ -444,8 +523,9 @@ fn normalize(
     };
     if contradictory {
         outcome = Outcome::Indeterminate(Uncertainty::ContradictoryControlReport);
+        cleanup = CleanupEvidence::Unconfirmed;
     }
-    (outcome, output)
+    (outcome, cleanup, output)
 }
 
 #[cfg(test)]
@@ -609,6 +689,12 @@ mod tests {
             Outcome::NotStarted(NotStarted::Cancelled)
         );
         assert_eq!(receipt.outcome().state(), ExecutionState::Cancelled);
+        assert_eq!(receipt.cleanup(), CleanupEvidence::NotApplicable);
+        assert_eq!(
+            receipt.resources().config_status,
+            ConfigStatus::NotRequested
+        );
+        assert_eq!(receipt.resources().observed, MetricObservation::Unavailable);
         assert_eq!(runtime.backend.calls, 0);
         assert!(matches!(receipt.output(), Output::Unavailable));
     }
@@ -622,6 +708,7 @@ mod tests {
         assert_eq!(receipt.operation_id(), 1);
         assert_eq!(receipt.backend_id(), "scripted-test-backend");
         assert_eq!(receipt.state(), ExecutionState::Exited);
+        assert_eq!(receipt.cleanup(), CleanupEvidence::Confirmed);
         assert_eq!(receipt.outcome().state(), ExecutionState::Exited);
         assert!(receipt.outcome().exited_zero());
         assert!(!receipt.cancellation_requested());
@@ -661,6 +748,7 @@ mod tests {
             receipt.outcome(),
             Outcome::Indeterminate(Uncertainty::CleanupUnconfirmed)
         );
+        assert_eq!(receipt.cleanup(), CleanupEvidence::Unconfirmed);
         assert!(!receipt.outcome().exited_zero());
         assert_eq!(runtime.backend.calls, 1);
     }
@@ -706,21 +794,23 @@ mod tests {
             (NotStarted::Cancelled, false, false),
             (NotStarted::DeadlineElapsed, false, false),
         ] {
-            let (outcome, _) =
+            let (outcome, cleanup, _) =
                 normalize(BackendReport::NotStarted(reason), 8, cancelled, timed_out);
             assert_eq!(
                 outcome,
                 Outcome::Indeterminate(Uncertainty::ContradictoryControlReport)
             );
+            assert_eq!(cleanup, CleanupEvidence::Unconfirmed);
         }
-        let (outcome, _) = normalize(
+        let (outcome, cleanup, _) = normalize(
             BackendReport::NotStarted(NotStarted::DeadlineElapsed),
             8,
             false,
             true,
         );
         assert_eq!(outcome.state(), ExecutionState::TimedOut);
-        let (outcome, _) = normalize(
+        assert_eq!(cleanup, CleanupEvidence::NotApplicable);
+        let (outcome, cleanup, _) = normalize(
             BackendReport::Terminated {
                 termination: Termination::Cancelled,
                 cleanup: Cleanup::Confirmed,
@@ -731,6 +821,7 @@ mod tests {
             false,
         );
         assert_eq!(outcome.state(), ExecutionState::Cancelled);
+        assert_eq!(cleanup, CleanupEvidence::Confirmed);
     }
 
     #[test]
@@ -756,7 +847,7 @@ mod tests {
 
     #[test]
     fn contradictory_terminated_control_claims_become_indeterminate() {
-        let (outcome, _) = normalize(
+        let (outcome, cleanup, _) = normalize(
             BackendReport::Terminated {
                 termination: Termination::Cancelled,
                 cleanup: Cleanup::Confirmed,
@@ -770,7 +861,8 @@ mod tests {
             outcome,
             Outcome::Indeterminate(Uncertainty::ContradictoryControlReport)
         );
-        let (outcome, _) = normalize(
+        assert_eq!(cleanup, CleanupEvidence::Unconfirmed);
+        let (outcome, cleanup, _) = normalize(
             BackendReport::Terminated {
                 termination: Termination::TimedOut,
                 cleanup: Cleanup::Confirmed,
@@ -784,6 +876,7 @@ mod tests {
             outcome,
             Outcome::Indeterminate(Uncertainty::ContradictoryControlReport)
         );
+        assert_eq!(cleanup, CleanupEvidence::Unconfirmed);
     }
 
     #[test]
@@ -794,11 +887,12 @@ mod tests {
             },
             exited(0, Cleanup::Unconfirmed, captured(b"123456789")),
         ] {
-            let (outcome, output) = normalize(report, 8, false, false);
+            let (outcome, cleanup, output) = normalize(report, 8, false, false);
             assert_eq!(
                 outcome,
                 Outcome::Indeterminate(Uncertainty::OutputBudgetViolated)
             );
+            assert_eq!(cleanup, CleanupEvidence::Unconfirmed);
             assert!(matches!(output, Output::Unavailable));
         }
     }
@@ -819,5 +913,135 @@ mod tests {
         assert!(rejection.to_string().contains("quarantined"));
         assert!(std::error::Error::source(&rejection).is_some());
         assert!(std::error::Error::source(&Rejection::OperationIdExhausted).is_none());
+    }
+
+    #[test]
+    fn runtime_preserves_structured_resource_and_cleanup_evidence() {
+        struct ResourceScripted {
+            limits: ConfiguredResourceLimits,
+            outcome: Option<BackendOutcome>,
+            quarantined: bool,
+        }
+
+        impl Backend for ResourceScripted {
+            fn identity(&self) -> &'static str {
+                "resource-scripted"
+            }
+
+            fn requested_resources(&self) -> Option<ConfiguredResourceLimits> {
+                Some(self.limits)
+            }
+
+            fn capabilities(&self) -> BackendCapabilities {
+                capabilities()
+            }
+
+            fn authorize(&self, request: &ValidatedRequest) -> Result<(), AuthorizationError> {
+                if self.quarantined {
+                    return Err(AuthorizationError::BackendUnavailable);
+                }
+                if request.program() == "fixture" {
+                    Ok(())
+                } else {
+                    Err(AuthorizationError::ProgramNotAllowed)
+                }
+            }
+
+            fn execute(
+                &mut self,
+                request: &ValidatedRequest,
+                control: &ExecutionControl<'_>,
+            ) -> BackendReport {
+                self.execute_with_evidence(request, control).report
+            }
+
+            fn execute_with_evidence(
+                &mut self,
+                _request: &ValidatedRequest,
+                _control: &ExecutionControl<'_>,
+            ) -> BackendOutcome {
+                let outcome = self.outcome.take().expect("scripted outcome");
+                if matches!(
+                    outcome.report,
+                    BackendReport::Terminated {
+                        cleanup: Cleanup::Unconfirmed,
+                        ..
+                    } | BackendReport::Indeterminate { .. }
+                ) {
+                    self.quarantined = true;
+                }
+                outcome
+            }
+        }
+
+        let limits = ConfiguredResourceLimits {
+            cpu_millis: Some(500),
+            cpu_rate_percent: None,
+            memory_bytes: Some(64 * 1024 * 1024),
+            max_tasks: Some(4),
+        };
+        let mut rt = Runtime::new(
+            ResourceScripted {
+                limits,
+                outcome: None,
+                quarantined: false,
+            },
+            OperatorPolicy::default(),
+        );
+
+        // Pre-cancellation preserves requested limits while marking config NotRequested.
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        let receipt = rt.execute(request(), &cancelled).unwrap();
+        assert_eq!(receipt.cleanup(), CleanupEvidence::NotApplicable);
+        assert_eq!(receipt.resources().requested, Some(limits));
+        assert_eq!(
+            receipt.resources().config_status,
+            ConfigStatus::NotRequested
+        );
+        assert_eq!(receipt.resources().configured, None);
+        assert_eq!(receipt.resources().observed, MetricObservation::Unavailable);
+
+        // Configuration failure is distinct from configured execution.
+        rt.backend.outcome = Some(BackendOutcome {
+            report: BackendReport::NotStarted(NotStarted::SpawnFailed),
+            resources: ResourceEvidence::configuration_failed(limits),
+        });
+        let token = CancellationToken::default();
+        let receipt = rt.execute(request(), &token).unwrap();
+        assert_eq!(
+            receipt.outcome(),
+            Outcome::NotStarted(NotStarted::SpawnFailed)
+        );
+        assert_eq!(receipt.cleanup(), CleanupEvidence::NotApplicable);
+        assert_eq!(receipt.resources().config_status, ConfigStatus::Failed);
+        assert_eq!(receipt.resources().configured, None);
+        assert!(!rt.backend().quarantined);
+
+        // Unconfirmed cleanup preserves metrics, marks cleanup Unconfirmed, and quarantines.
+        let metrics = ObservedResourceMetrics {
+            cpu_usage_us: Some(1200),
+            pids_max_events: Some(1),
+            ..Default::default()
+        };
+        rt.backend.outcome = Some(BackendOutcome {
+            report: exited(0, Cleanup::Unconfirmed, captured(b"ok")),
+            resources: ResourceEvidence::configured(limits, MetricObservation::Partial(metrics)),
+        });
+        let receipt = rt.execute(request(), &token).unwrap();
+        assert_eq!(
+            receipt.outcome(),
+            Outcome::Indeterminate(Uncertainty::CleanupUnconfirmed)
+        );
+        assert_eq!(receipt.cleanup(), CleanupEvidence::Unconfirmed);
+        assert_eq!(receipt.resources().config_status, ConfigStatus::Configured);
+        assert_eq!(
+            receipt.resources().observed,
+            MetricObservation::Partial(metrics)
+        );
+        assert_eq!(
+            rt.execute(request(), &token).unwrap_err(),
+            Rejection::Authorization(AuthorizationError::BackendUnavailable)
+        );
     }
 }

@@ -13,8 +13,8 @@ use aer_protocol::{
     AdmissionError, Isolation, Limits, Network, OperatorPolicy, Request, Requirements,
 };
 use aer_runtime::{
-    AuthorizationError, CancellationToken, ExitReason, NotStarted, Outcome, Output, Receipt,
-    Rejection, Runtime, Termination,
+    AuthorizationError, CancellationToken, CleanupEvidence, ConfigStatus, ExitReason,
+    MetricObservation, NotStarted, Outcome, Output, Receipt, Rejection, Runtime, Termination,
 };
 
 struct Workspace(PathBuf);
@@ -543,4 +543,175 @@ fn cancelling_one_job_does_not_interrupt_an_independent_job() {
         assert_eq!(captured(&second_result).stdout(), b"independent\n");
         assert!(captured(&second_result).is_lossless());
     });
+}
+
+#[test]
+fn resource_evidence_reports_configured_limits_and_partial_windows_metrics() {
+    let workspace = Workspace::new();
+    let limits = JobLimits::new(8, 256 * 1024 * 1024)
+        .unwrap()
+        .with_cpu_rate_percent(50)
+        .unwrap();
+    let configured = backend(&workspace).with_job_limits(limits);
+    let mut runtime = Runtime::new(configured, policy());
+    let token = CancellationToken::default();
+
+    // Normal execution records configured limits and partial Windows CPU accounting.
+    let receipt = runtime
+        .execute(request(&["cpu-burn"], 10_000, 256), &token)
+        .unwrap();
+    assert!(receipt.outcome().exited_zero(), "{receipt:?}");
+    assert_eq!(receipt.cleanup(), CleanupEvidence::Confirmed);
+    assert_eq!(receipt.resources().config_status, ConfigStatus::Configured);
+    assert_eq!(
+        receipt.resources().configured.unwrap().cpu_rate_percent,
+        Some(50)
+    );
+    assert_eq!(
+        receipt.resources().configured.unwrap().memory_bytes,
+        Some(256 * 1024 * 1024)
+    );
+    assert_eq!(receipt.resources().configured.unwrap().max_tasks, Some(8));
+    let MetricObservation::Partial(metrics) = receipt.resources().observed else {
+        panic!(
+            "expected partial Windows job metrics, got {:?}",
+            receipt.resources().observed
+        );
+    };
+    assert!(metrics.cpu_usage_us.is_some());
+    // Unsupported Linux-only counters must remain None, never fabricated as zero.
+    assert_eq!(metrics.memory_oom_kill_events, None);
+    assert_eq!(metrics.pids_max_events, None);
+    assert_eq!(metrics.cpu_throttled_periods, None);
+
+    // Pre-cancellation reports requested limits, NotRequested config, and Unavailable metrics.
+    let cancelled = CancellationToken::default();
+    cancelled.cancel();
+    let pre = runtime
+        .execute(request(&["exit"], 10_000, 64), &cancelled)
+        .unwrap();
+    assert_eq!(pre.outcome(), Outcome::NotStarted(NotStarted::Cancelled));
+    assert_eq!(pre.cleanup(), CleanupEvidence::NotApplicable);
+    assert_eq!(pre.resources().config_status, ConfigStatus::NotRequested);
+    assert_eq!(pre.resources().configured, None);
+    assert_eq!(pre.resources().observed, MetricObservation::Unavailable);
+    assert!(!runtime.backend().is_quarantined());
+}
+
+#[test]
+fn repeated_execution_succeeds_after_recoverable_spawn_failure_and_cancellation() {
+    let workspace = Workspace::new();
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_aer-windows-fixture"));
+    let gone = workspace.0.join("vanished.exe");
+    fs::copy(&exe, &gone).unwrap();
+    let sysroot = std::env::var("SystemRoot").unwrap();
+    let configured = WindowsBackend::new(
+        "good".into(),
+        exe,
+        workspace.0.clone(),
+        vec![
+            ("SystemRoot".into(), sysroot.clone()),
+            ("AER_FIXTURE_VALUE".into(), "ok".into()),
+        ],
+    )
+    .unwrap()
+    .approve(
+        "gone".into(),
+        gone.clone(),
+        workspace.0.clone(),
+        vec![("SystemRoot".into(), sysroot)],
+    )
+    .unwrap();
+    fs::remove_file(&gone).unwrap();
+
+    let mut runtime = Runtime::new(configured, policy());
+    let live = CancellationToken::default();
+    let cancelled = CancellationToken::default();
+    cancelled.cancel();
+
+    for _ in 0..4 {
+        let mut fail_req = request(&["exit"], 10_000, 64);
+        fail_req.program = "gone".into();
+        let failed = runtime.execute(fail_req, &live).unwrap();
+        assert_eq!(
+            failed.outcome(),
+            Outcome::NotStarted(NotStarted::SpawnFailed)
+        );
+        assert_eq!(failed.cleanup(), CleanupEvidence::NotApplicable);
+        assert!(!runtime.backend().is_quarantined());
+
+        let mut cancel_req = request(&["exit"], 10_000, 64);
+        cancel_req.program = "good".into();
+        let stopped = runtime.execute(cancel_req, &cancelled).unwrap();
+        assert_eq!(
+            stopped.outcome(),
+            Outcome::NotStarted(NotStarted::Cancelled)
+        );
+        assert!(!runtime.backend().is_quarantined());
+
+        let mut ok_req = request(&["env-tag"], 10_000, 256);
+        ok_req.program = "good".into();
+        let ok = runtime.execute(ok_req, &live).unwrap();
+        assert!(ok.outcome().exited_zero(), "{ok:?}");
+        assert_eq!(ok.cleanup(), CleanupEvidence::Confirmed);
+        assert_eq!(
+            String::from_utf8_lossy(captured(&ok).stdout()).trim(),
+            "ok:marker"
+        );
+    }
+}
+
+#[test]
+fn repeated_concurrent_independent_jobs_preserve_isolation_and_receipts() {
+    use std::sync::Barrier;
+
+    for wave in 0..4 {
+        let barrier = Barrier::new(3);
+        let workspaces: Vec<Workspace> = (0..3)
+            .map(|idx| {
+                let ws = Workspace::new();
+                fs::write(ws.0.join("cwd-marker"), format!("w{wave}-{idx}")).unwrap();
+                ws
+            })
+            .collect();
+        thread::scope(|scope| {
+            let handles: Vec<_> = workspaces
+                .iter()
+                .enumerate()
+                .map(|(idx, ws)| {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        let exe = PathBuf::from(env!("CARGO_BIN_EXE_aer-windows-fixture"));
+                        let configured = WindowsBackend::new(
+                            "fixture".into(),
+                            exe,
+                            ws.0.clone(),
+                            vec![
+                                ("SystemRoot".into(), std::env::var("SystemRoot").unwrap()),
+                                ("AER_FIXTURE_VALUE".into(), format!("t{idx}")),
+                            ],
+                        )
+                        .unwrap();
+                        barrier.wait();
+                        let receipt = Runtime::new(configured, policy())
+                            .execute(
+                                request(&["env-tag"], 10_000, 256),
+                                &CancellationToken::default(),
+                            )
+                            .unwrap();
+                        (idx, receipt)
+                    })
+                })
+                .collect();
+            for handle in handles {
+                let (idx, receipt) = handle.join().unwrap();
+                assert!(receipt.outcome().exited_zero(), "{receipt:?}");
+                assert_eq!(receipt.cleanup(), CleanupEvidence::Confirmed);
+                assert_eq!(
+                    String::from_utf8_lossy(captured(&receipt).stdout()).trim(),
+                    format!("t{idx}:w{wave}-{idx}")
+                );
+            }
+        });
+    }
 }

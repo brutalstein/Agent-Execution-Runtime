@@ -6,7 +6,10 @@ use std::{
 };
 
 use aer_protocol::{BackendCapabilities, MAX_OUTPUT_BYTES, MAX_TIMEOUT_MS, ValidatedRequest};
-use aer_runtime::{AuthorizationError, Backend, BackendReport, ExecutionControl, NotStarted};
+use aer_runtime::{
+    AuthorizationError, Backend, BackendOutcome, BackendReport, ConfiguredResourceLimits,
+    ExecutionControl, NotStarted, ResourceEvidence,
+};
 
 const MAX_WINDOWS_UNITS: usize = 32_767;
 
@@ -172,12 +175,22 @@ fn validate_alias(alias: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+pub(crate) fn to_configured_limits(limits: JobLimits) -> ConfiguredResourceLimits {
+    ConfiguredResourceLimits {
+        cpu_millis: None,
+        cpu_rate_percent: limits.cpu_rate_percent(),
+        memory_bytes: Some(limits.committed_bytes() as u64),
+        max_tasks: Some(limits.active_processes()),
+    }
+}
+
 /// All executable, cwd and environment configuration is supplied by a trusted
 /// operator. Approved executables and their directories must remain trusted.
 /// This is not an executable integrity check, filesystem fence or sandbox.
 pub struct WindowsBackend {
     programs: BTreeMap<String, ApprovedProgram>,
     job_limits: JobLimits,
+    unavailable: bool,
 }
 
 impl WindowsBackend {
@@ -192,6 +205,7 @@ impl WindowsBackend {
         let backend = Self {
             programs: BTreeMap::new(),
             job_limits: JobLimits::default(),
+            unavailable: false,
         };
         backend.approve(alias, executable, cwd, environment)
     }
@@ -225,6 +239,17 @@ impl WindowsBackend {
         self.job_limits
     }
 
+    /// True after an unconfirmed cleanup or indeterminate native failure has
+    /// quarantined this backend instance against further launches.
+    pub fn is_quarantined(&self) -> bool {
+        self.unavailable
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_quarantined(&mut self, quarantined: bool) {
+        self.unavailable = quarantined;
+    }
+
     pub(crate) fn program(&self, alias: &str) -> Option<&ApprovedProgram> {
         self.programs.get(alias)
     }
@@ -233,6 +258,10 @@ impl WindowsBackend {
 impl Backend for WindowsBackend {
     fn identity(&self) -> &'static str {
         "aer-backend-windows"
+    }
+
+    fn requested_resources(&self) -> Option<ConfiguredResourceLimits> {
+        Some(to_configured_limits(self.job_limits))
     }
 
     fn capabilities(&self) -> BackendCapabilities {
@@ -248,6 +277,9 @@ impl Backend for WindowsBackend {
     }
 
     fn authorize(&self, request: &ValidatedRequest) -> Result<(), AuthorizationError> {
+        if self.unavailable {
+            return Err(AuthorizationError::BackendUnavailable);
+        }
         let program = self
             .program(request.program())
             .ok_or(AuthorizationError::ProgramNotAllowed)?;
@@ -259,13 +291,37 @@ impl Backend for WindowsBackend {
         request: &ValidatedRequest,
         control: &ExecutionControl<'_>,
     ) -> BackendReport {
+        self.execute_with_evidence(request, control).report
+    }
+
+    fn execute_with_evidence(
+        &mut self,
+        request: &ValidatedRequest,
+        control: &ExecutionControl<'_>,
+    ) -> BackendOutcome {
+        let requested = to_configured_limits(self.job_limits);
+        if self.unavailable {
+            return BackendOutcome {
+                report: BackendReport::NotStarted(NotStarted::SpawnFailed),
+                resources: ResourceEvidence::requested_not_started(Some(requested)),
+            };
+        }
         let Some(program) = self.program(request.program()) else {
-            return BackendReport::NotStarted(NotStarted::SpawnFailed);
+            return BackendOutcome {
+                report: BackendReport::NotStarted(NotStarted::SpawnFailed),
+                resources: ResourceEvidence::requested_not_started(Some(requested)),
+            };
         };
         if program.command_line(request.args()).is_err() {
-            return BackendReport::NotStarted(NotStarted::SpawnFailed);
+            return BackendOutcome {
+                report: BackendReport::NotStarted(NotStarted::SpawnFailed),
+                resources: ResourceEvidence::requested_not_started(Some(requested)),
+            };
         }
-        crate::native::execute(program, self.job_limits, request, control)
+        let (outcome, reusable) =
+            crate::native::execute(program, self.job_limits, request, control);
+        self.unavailable = !reusable;
+        outcome
     }
 }
 

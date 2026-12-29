@@ -1,5 +1,6 @@
 use std::{
     ffi::CString,
+    fmt,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     mem::MaybeUninit,
@@ -10,10 +11,71 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+use crate::metrics::{
+    CGROUP_ROOT, GroupMetrics, OwnershipToken, counter, parse_metrics, unified_membership,
+};
+
 const PERIOD_US: u64 = 100_000;
 const MIB: u64 = 1024 * 1024;
 const CGROUP2_MAGIC: u64 = 0x6367_7270;
+
+/// Failure returned by [`Group::create`]. Explicitly distinguishes a
+/// recoverable initialization failure (where any newly created directory was
+/// cleanly removed, or none was created) from an unresolved ownership failure
+/// where cleanup of a partially initialized cgroup also failed.
+#[derive(Debug)]
+pub struct CreateError {
+    cause: io::Error,
+    cleanup_error: Option<io::Error>,
+}
+
+impl CreateError {
+    fn clean(cause: io::Error) -> Self {
+        Self {
+            cause,
+            cleanup_error: None,
+        }
+    }
+
+    pub fn cause(&self) -> &io::Error {
+        &self.cause
+    }
+
+    pub fn cleanup_error(&self) -> Option<&io::Error> {
+        self.cleanup_error.as_ref()
+    }
+
+    /// True when a freshly created cgroup directory could not be removed after
+    /// partial configuration failed. Callers must quarantine the backend.
+    pub fn is_cleanup_unresolved(&self) -> bool {
+        self.cleanup_error.is_some()
+    }
+}
+
+impl fmt::Display for CreateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.cleanup_error {
+            None => write!(f, "cgroup creation failed: {}", self.cause),
+            Some(cleanup) => write!(
+                f,
+                "cgroup creation failed ({}); cleanup also failed ({cleanup})",
+                self.cause
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CreateError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+impl From<CreateError> for io::Error {
+    fn from(error: CreateError) -> Self {
+        io::Error::new(error.cause.kind(), error)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceLimits {
@@ -62,24 +124,11 @@ impl ResourceLimits {
     }
 }
 
-fn unified_membership(record: &str) -> io::Result<PathBuf> {
-    let mut entries = record.lines().filter_map(|line| line.strip_prefix("0::"));
-    let path = entries
-        .next()
-        .ok_or_else(|| io::Error::other("no unified cgroup"))?;
-    let path = Path::new(path);
-    if entries.next().is_some()
-        || !path.is_absolute()
-        || path.components().any(|part| {
-            matches!(
-                part,
-                std::path::Component::ParentDir | std::path::Component::CurDir
-            )
-        })
-    {
-        return Err(io::Error::other("invalid unified cgroup membership"));
-    }
-    Ok(Path::new(CGROUP_ROOT).join(path.strip_prefix("/").map_err(io::Error::other)?))
+/// Validate that `parent` is an absolute, canonical, empty cgroup v2 domain
+/// directly above the calling supervisor's leaf with cpu, memory and pids
+/// subtree controllers enabled.
+pub fn validate_delegated_parent(parent: &Path) -> io::Result<PathBuf> {
+    validate_parent(parent)
 }
 
 fn is_cgroup2(path: &Path) -> io::Result<bool> {
@@ -91,13 +140,6 @@ fn is_cgroup2(path: &Path) -> io::Result<bool> {
     }
     // SAFETY: statfs succeeded and initialized the structure.
     Ok(unsafe { info.assume_init() }.f_type as u64 == CGROUP2_MAGIC)
-}
-
-/// Validate that `parent` is an absolute, canonical, empty cgroup v2 domain
-/// directly above the calling supervisor's leaf with cpu, memory and pids
-/// subtree controllers enabled.
-pub fn validate_delegated_parent(parent: &Path) -> io::Result<PathBuf> {
-    validate_parent(parent)
 }
 
 fn validate_parent(parent: &Path) -> io::Result<PathBuf> {
@@ -156,58 +198,61 @@ fn set_verified(directory: &Path, name: &str, value: &str) -> io::Result<()> {
     }
 }
 
-fn counter(record: &str, key: &str) -> io::Result<u64> {
-    let mut values = record.lines().filter_map(|line| {
-        let mut fields = line.split_whitespace();
-        (fields.next()? == key).then_some(fields)
-    });
-    let mut fields = values
-        .next()
-        .ok_or_else(|| io::Error::other("missing kernel counter"))?;
-    let value = fields
-        .next()
-        .ok_or_else(|| io::Error::other("missing counter value"))?
-        .parse::<u64>()
-        .map_err(io::Error::other)?;
-    if fields.next().is_some() || values.next().is_some() {
-        return Err(io::Error::other("ambiguous kernel counter"));
-    }
-    Ok(value)
-}
-
 /// Owned fresh child of an explicitly delegated, exclusively managed
-/// cgroup. The operator must keep the mount, directories and control
-/// files stable. Never pass an untrusted path or give workload code
-/// write access to its own resource policy in an isolation deployment.
+/// cgroup. Ownership is released exactly once: explicit [`Group::remove`]
+/// disarms [`Drop`] so no redundant or unsafe removal can follow.
+/// Never pass an untrusted path or give workload code write access to its
+/// own resource policy in an isolation deployment.
+#[derive(Debug)]
 pub struct Group {
     directory: PathBuf,
     attachment_issued: bool,
+    ownership: OwnershipToken,
 }
 
 impl Group {
-    pub fn create(parent: &Path, limits: ResourceLimits) -> io::Result<Self> {
-        let parent = validate_parent(parent)?;
+    pub fn create(parent: &Path, limits: ResourceLimits) -> Result<Self, CreateError> {
+        let parent = validate_parent(parent).map_err(CreateError::clean)?;
         // SAFETY: read-only sysconf query, with no pointer arguments.
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         if page_size <= 0 || !limits.memory_bytes.is_multiple_of(page_size as u64) {
-            return Err(io::Error::other(
+            return Err(CreateError::clean(io::Error::other(
                 "memory limit must align to kernel page size",
-            ));
+            )));
         }
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let sequence = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
-            .map_err(|_| io::Error::other("cgroup name space exhausted"))?;
+            .map_err(|_| CreateError::clean(io::Error::other("cgroup name space exhausted")))?;
         let directory = parent.join(format!("aer-job-{}-{sequence}", std::process::id()));
         // Never adopt or delete a pre-existing group if mkdir fails.
-        fs::create_dir(&directory)?;
+        fs::create_dir(&directory).map_err(CreateError::clean)?;
+        Self::initialize_owned(directory, limits, Self::configure, Self::remove)
+    }
+
+    /// Complete initialization of a freshly created, exclusively owned
+    /// directory. If `configure` fails, explicitly remove the directory and
+    /// propagate any removal failure instead of silently discarding it in Drop.
+    fn initialize_owned(
+        directory: PathBuf,
+        limits: ResourceLimits,
+        configure_fn: fn(&Self, ResourceLimits) -> io::Result<()>,
+        remove_fn: fn(Self) -> io::Result<()>,
+    ) -> Result<Self, CreateError> {
         let group = Self {
             directory,
             attachment_issued: false,
+            ownership: OwnershipToken::new(),
         };
-        group.configure(limits)?;
+        if let Err(cause) = configure_fn(&group, limits) {
+            let cleanup_error = remove_fn(group).err();
+            return Err(CreateError {
+                cause,
+                cleanup_error,
+            });
+        }
         Ok(group)
     }
 
@@ -240,7 +285,7 @@ impl Group {
     /// The caller must use it exclusively in one forked launch child.
     /// Migration itself is not limited by pids.max, so do not reuse it.
     pub fn prepare_attachment(&mut self) -> io::Result<Attachment> {
-        if self.attachment_issued || self.populated()? {
+        if !self.ownership.is_owned() || self.attachment_issued || self.populated()? {
             return Err(io::Error::other("group already used or populated"));
         }
         let file = OpenOptions::new()
@@ -289,6 +334,21 @@ impl Group {
         )
     }
 
+    /// Capture observed cgroup v2 resource counters before removing the group.
+    /// Unreadable or unsupported counters remain `None`; never fabricates zero.
+    pub fn read_metrics(&self) -> GroupMetrics {
+        let cpu_stat = fs::read_to_string(self.directory.join("cpu.stat")).ok();
+        let memory_peak = fs::read_to_string(self.directory.join("memory.peak")).ok();
+        let memory_events = fs::read_to_string(self.directory.join("memory.events")).ok();
+        let pids_events = fs::read_to_string(self.directory.join("pids.events")).ok();
+        parse_metrics(
+            cpu_stat.as_deref(),
+            memory_peak.as_deref(),
+            memory_events.as_deref(),
+            pids_events.as_deref(),
+        )
+    }
+
     /// Kill members of this owned cgroup, not arbitrary PIDs. A successful
     /// write alone is not evidence that cleanup has completed.
     pub fn kill_members(&self) -> io::Result<()> {
@@ -306,11 +366,18 @@ impl Group {
             if Instant::now() >= deadline {
                 return Ok(false);
             }
-            thread::sleep(Duration::from_millis(5));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            thread::sleep(Duration::from_millis(5).min(remaining));
         }
     }
 
-    pub fn remove(self) -> io::Result<()> {
+    /// Explicitly verify empty state and remove this owned cgroup directory.
+    /// Releases ownership regardless of outcome so `Drop` never performs a
+    /// redundant or silent second removal attempt.
+    pub fn remove(mut self) -> io::Result<()> {
+        if !self.ownership.take() {
+            return Err(io::Error::other("cgroup ownership already released"));
+        }
         if self.populated()? {
             return Err(io::Error::other("cannot remove populated cgroup"));
         }
@@ -320,8 +387,12 @@ impl Group {
 
 impl Drop for Group {
     fn drop(&mut self) {
-        // Best-effort removal only, never silently kill or recursively
-        // delete. Unresolved groups require explicit operator cleanup.
+        if !self.ownership.take() {
+            return;
+        }
+        // Best-effort fallback only when dropped without explicit remove().
+        // Never silently kill or recursively delete. Unresolved groups require
+        // explicit operator cleanup.
         if matches!(self.populated(), Ok(false)) {
             let _ = fs::remove_dir(&self.directory);
         }
@@ -390,31 +461,6 @@ mod tests {
     }
 
     #[test]
-    fn membership_parser_rejects_ambiguity_and_traversal() {
-        assert_eq!(
-            unified_membership("0::/service/supervisor\n").unwrap(),
-            Path::new(CGROUP_ROOT).join("service/supervisor")
-        );
-        for record in ["", "2:cpu:/a", "0::relative", "0::/../a", "0::/a\n0::/b"] {
-            assert!(unified_membership(record).is_err());
-        }
-    }
-
-    #[test]
-    fn kernel_counter_requires_unique_numeric_value() {
-        assert_eq!(counter("other 7\npopulated 0\n", "populated").unwrap(), 0);
-        for record in [
-            "",
-            "populated",
-            "populated yes",
-            "populated 0 1",
-            "populated 0\npopulated 1",
-        ] {
-            assert!(counter(record, "populated").is_err());
-        }
-    }
-
-    #[test]
     fn root_and_non_cgroup_paths_are_refused() {
         let limits = ResourceLimits::new(100, 64 * MIB, 4).unwrap();
         for path in [
@@ -422,7 +468,107 @@ mod tests {
             Path::new("/tmp"),
             Path::new("relative"),
         ] {
-            assert!(Group::create(path, limits).is_err());
+            let err = Group::create(path, limits).unwrap_err();
+            assert!(!err.is_cleanup_unresolved());
         }
+    }
+
+    #[test]
+    fn partial_configuration_failure_cleans_up_or_reports_unresolved_cleanup() {
+        let base = std::env::temp_dir().join(format!(
+            "aer-cg-partial-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&base).unwrap();
+        let limits = ResourceLimits::new(100, 64 * MIB, 4).unwrap();
+
+        // Case 1a: partial configuration fails and explicit removal fails ->
+        // cleanup error is propagated so the caller can quarantine.
+        let unresolved_dir = base.join("unresolved");
+        fs::create_dir(&unresolved_dir).unwrap();
+        fs::write(unresolved_dir.join("cgroup.events"), "populated 0\n").unwrap();
+        fn fail_config(_: &Group, _: ResourceLimits) -> io::Result<()> {
+            Err(io::Error::other("injected partial config failure"))
+        }
+        let unresolved =
+            Group::initialize_owned(unresolved_dir.clone(), limits, fail_config, Group::remove)
+                .unwrap_err();
+        assert!(unresolved.is_cleanup_unresolved());
+        assert!(unresolved.cleanup_error().is_some());
+        assert!(unresolved.to_string().contains("cleanup also failed"));
+
+        // Case 1b: partial configuration fails and explicit removal succeeds ->
+        // recoverable failure (no unresolved cleanup) and directory is gone.
+        let recoverable_dir = base.join("recoverable");
+        fs::create_dir(&recoverable_dir).unwrap();
+        fn clean_remove(mut group: Group) -> io::Result<()> {
+            assert!(group.ownership.take());
+            fs::remove_dir(&group.directory)
+        }
+        let recoverable =
+            Group::initialize_owned(recoverable_dir.clone(), limits, fail_config, clean_remove)
+                .unwrap_err();
+        assert!(!recoverable.is_cleanup_unresolved());
+        assert!(recoverable.cleanup_error().is_none());
+        assert!(!recoverable_dir.exists());
+
+        // Case 2: populated group refuses explicit remove and propagates error.
+        let populated_dir = base.join("populated");
+        fs::create_dir(&populated_dir).unwrap();
+        fs::write(populated_dir.join("cgroup.events"), "populated 1\n").unwrap();
+        let group = Group {
+            directory: populated_dir.clone(),
+            attachment_issued: false,
+            ownership: OwnershipToken::new(),
+        };
+        assert!(group.remove().is_err());
+        assert!(populated_dir.exists());
+
+        // Case 3: readback mismatch is detected by set_verified.
+        let mismatch_dir = base.join("mismatch");
+        fs::create_dir(&mismatch_dir).unwrap();
+        let control = mismatch_dir.join("cpu.max");
+        fs::write(&control, "10000 100000").unwrap();
+        assert!(set_verified(&mismatch_dir, "cpu.max", "20000 100000").is_ok());
+        fs::write(&control, "99999 100000 extra\n").unwrap();
+        assert!(set_verified(&mismatch_dir, "cpu.max", "1000").is_err());
+
+        // Case 4: explicit remove releases ownership once and Drop does not
+        // remove a recreated directory at the same path.
+        let once_dir = base.join("remove-once");
+        fs::create_dir(&once_dir).unwrap();
+        let mut owned = Group {
+            directory: once_dir.clone(),
+            attachment_issued: false,
+            ownership: OwnershipToken::new(),
+        };
+        // Claim ownership as remove() does on success, then drop: directory
+        // recreated afterwards must remain untouched by Drop.
+        assert!(owned.ownership.take());
+        drop(owned);
+        assert!(once_dir.exists());
+
+        // Case 5: attachment preparation fails when cgroup.procs is missing,
+        // when populated, or when ownership has been released.
+        let attach_dir = base.join("attach-fail");
+        fs::create_dir(&attach_dir).unwrap();
+        fs::write(attach_dir.join("cgroup.events"), "populated 0\n").unwrap();
+        let mut no_procs = Group {
+            directory: attach_dir.clone(),
+            attachment_issued: false,
+            ownership: OwnershipToken::new(),
+        };
+        assert!(no_procs.prepare_attachment().is_err());
+        assert!(!no_procs.attachment_issued);
+        fs::write(attach_dir.join("cgroup.events"), "populated 1\n").unwrap();
+        fs::write(attach_dir.join("cgroup.procs"), "").unwrap();
+        assert!(no_procs.prepare_attachment().is_err());
+        assert!(no_procs.ownership.take());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

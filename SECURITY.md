@@ -38,7 +38,11 @@ untrusted callers.
 
 `aer-linux-resources` manages fresh cgroup v2 leaves in an explicit
 trusted delegated subtree, and `aer-backend-unix` optionally integrates
-it on Linux via operator-supplied `with_resource_group`.
+it on Linux via operator-supplied `with_resource_group`. Ownership is
+released exact-once on explicit removal so `Drop` cannot perform a
+duplicate removal; partial initialization failures explicitly remove the
+newly created directory and propagate any cleanup failure so the backend
+quarantines rather than silently leaking or adopting external groups.
 Kernel resource limits and `cgroup.kill` do not confine malicious
 same-UID workloads with access to cgroup control files. Do not expose
 the primitive as an agent-selected path or attachment operation. Never
@@ -48,4 +52,6 @@ quarantine the backend. See docs/linux-resources.md.
 
 Windows Job Object UI restrictions (`JobObjectBasicUIRestrictions`),
 `DIE_ON_UNHANDLED_EXCEPTION` and CPU hard caps are defense-in-depth
-hardening for trusted-local jobs, not a security sandbox.
+hardening for trusted-local jobs, not a security sandbox. Unconfirmed
+Windows job cleanup or indeterminate post-launch failures quarantine the
+`WindowsBackend` instance against further launches.

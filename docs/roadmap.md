@@ -80,9 +80,34 @@ as an ordinary user in a transient delegated service.
 - Gate: full four-platform CI matrix (`ubuntu-24.04`, `windows-2025`,
   `windows-11-arm`, `macos-15`) plus six end-to-end delegated Linux
   cgroup v2 runtime probes including session-escaping (`setsid`)
-  descendant cleanup and cgroup FD non-inheritance. Next: privilege
-  separation / namespace isolation so workloads cannot modify their
-  own cgroup control files or host filesystem/network.
+  descendant cleanup and cgroup FD non-inheritance. (Verified on `main`
+  commit `4d56201`.)
+
+## Phase 2e: runtime reliability & failure-safety hardening (local candidate)
+
+- Make Linux cgroup lifecycle failure-safe with exact-once ownership
+  release (`OwnershipToken`), explicit partial-init cleanup and
+  `CreateError` propagation (no silent leak or duplicate `Drop`).
+- Recheck cancellation and deadline after resource/pipe/attribute
+  preparation and immediately before OS spawn across Linux, macOS, and
+  Windows; safely dispose prepared unused resources or quarantine on
+  disposal failure.
+- Strengthen exceptional post-launch cleanup (`exceptional_cleanup` on
+  Unix pipe setup failure, non-aborting reap failures during cgroup
+  cleanup, Windows backend quarantine on unconfirmed/indeterminate
+  outcomes, duplicate cleanup prevention).
+- Add structured, backward-compatible `CleanupEvidence` and
+  `ResourceEvidence` on `Receipt` separating requested limits,
+  configured/failed status, and observed counters (Linux cgroup v2
+  counters captured before removal; Windows job CPU accounting as
+  `Partial`; unsupported counters remain `None`/`Unavailable`).
+- Add narrow deterministic failure-injection tests across `runtime`,
+  `linux-resources`, `backend-windows`, and `backend-unix`.
+- Gate: local Windows x64 verification complete; Linux, macOS, and
+  Windows ARM64 native tests and real Linux delegated cgroup probes
+  remain unverified until executed on those platforms / CI. Next:
+  privilege separation / namespace isolation, then public CLI execution
+  and MCP adapter.
 
 ## Phase 2: verified isolation and portability
 

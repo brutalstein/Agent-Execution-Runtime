@@ -108,3 +108,38 @@ global atoms, system parameters and `ExitWindows` restrictions). Check
 `TerminateJobObject` results during cleanup. These remain
 defense-in-depth hardening for trusted-local jobs, not a security
 sandbox.
+
+## ADR-0015: Phase 2e failure-safe ownership, pre-launch rechecks, and structured resource evidence
+
+1. **Exact-once cgroup ownership and explicit partial-init cleanup**:
+   `aer-linux-resources::Group` holds an `OwnershipToken` released
+   exactly once on explicit `remove()`, disarming `Drop` so no
+   redundant or unsafe removal can follow. Partial configuration
+   failures inside `Group::create()` explicitly remove the freshly
+   created directory and return a typed `CreateError` distinguishing
+   clean recoverable failures from unresolved cleanup failures (which
+   quarantine the Unix backend).
+2. **Pre-launch cancellation and deadline rechecks**:
+   Linux, macOS, and Windows backends recheck `ExecutionControl` after
+   resource/pipe/attribute preparation and immediately before the
+   native launch call (`command.spawn`, `posix_spawn`, `CreateProcessW`),
+   disposing of prepared unused resources and reporting `NotStarted`
+   without launching a process (or `Indeterminate` + quarantine if
+   unused cgroup disposal fails). No hard real-time bound is claimed.
+3. **Exceptional post-launch cleanup and symmetric quarantine**:
+   Unix pipe nonblocking failures run a bounded `exceptional_cleanup`
+   path (signaling, cgroup kill, reaping, metric capture, and removal)
+   before returning `Indeterminate` and quarantining. Reap errors do
+   not abort cgroup removal prematurely. Windows `WindowsBackend` now
+   quarantines on unconfirmed cleanup or indeterminate failures, and
+   `Child::cleanup` prevents duplicate cleanup execution.
+4. **Structured, non-fabricated resource evidence**:
+   `aer-runtime` keeps `ResourceEvidence` (`requested`, `config_status`,
+   `configured`, `observed: MetricObservation`) and `CleanupEvidence`
+   separate from portable `Outcome` and `CapturedOutput`. Linux cgroup
+   counters (`cpu.stat`, optional `memory.peak`, `memory.events`,
+   `pids.events`) are read before group removal; Windows job CPU
+   accounting is reported explicitly as `MetricObservation::Partial`.
+   Unsupported or unreadable counters remain `None`/`Unavailable` and
+   are never fabricated as zero. No serialization framework or wire
+   protocol is introduced.

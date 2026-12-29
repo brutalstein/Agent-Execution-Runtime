@@ -13,8 +13,9 @@ use std::{
 
 use aer_protocol::ValidatedRequest;
 use aer_runtime::{
-    BackendReport, CaptureBuffer, Cleanup, ExecutionControl, ExitReason, NotStarted, Output,
-    Stream, Termination,
+    BackendOutcome, BackendReport, CaptureBuffer, Cleanup, ExecutionControl, ExitReason,
+    MetricObservation, NotStarted, ObservedResourceMetrics, Output, ResourceEvidence, Stream,
+    Termination,
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -53,7 +54,10 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{JobLimits, config::ApprovedProgram};
+use crate::{
+    JobLimits,
+    config::{ApprovedProgram, to_configured_limits},
+};
 
 const POLL: Duration = Duration::from_millis(2);
 const CLEANUP_GRACE: Duration = Duration::from_secs(2);
@@ -394,25 +398,94 @@ struct Child {
     thread: OwnedHandle,
     stdout: PipeReader,
     stderr: PipeReader,
+    cleaned_up: bool,
 }
 
-fn launch(
+enum LaunchResult {
+    Spawned(Child),
+    ConfigFailed,
+    PrepOrSpawnFailed,
+    StoppedBeforeLaunch(NotStarted),
+}
+
+/// Narrow private test seam for deterministic failure injection around native
+/// launch, resume, and cleanup stages without introducing production mocks.
+struct NativeHooks<'a> {
+    create_job: fn(JobLimits) -> io::Result<OwnedHandle>,
+    before_spawn: &'a dyn Fn(&ExecutionControl<'_>),
+    resume_thread: fn(&OwnedHandle) -> u32,
+    terminate_job: fn(&OwnedHandle) -> i32,
+    snapshot_members: fn(&Child) -> io::Result<Vec<OwnedHandle>>,
+    cleanup_grace: Duration,
+}
+
+fn default_resume_thread(thread: &OwnedHandle) -> u32 {
+    // SAFETY: the primary thread is owned and initially suspended.
+    unsafe { ResumeThread(raw(thread)) }
+}
+
+fn default_terminate_job(job: &OwnedHandle) -> i32 {
+    // SAFETY: terminate only processes assigned to our unnamed job.
+    // KILL_ON_JOB_CLOSE remains the last-resort RAII guard.
+    unsafe { TerminateJobObject(raw(job), 1) }
+}
+
+fn noop_before_spawn(_: &ExecutionControl<'_>) {}
+
+fn default_hooks() -> NativeHooks<'static> {
+    NativeHooks {
+        create_job: new_job,
+        before_spawn: &noop_before_spawn,
+        resume_thread: default_resume_thread,
+        terminate_job: default_terminate_job,
+        snapshot_members: Child::member_handles,
+        cleanup_grace: CLEANUP_GRACE,
+    }
+}
+
+fn launch_with_hooks(
     program: &ApprovedProgram,
     job_limits: JobLimits,
     mut command: Vec<u16>,
-) -> io::Result<Child> {
-    let job = new_job(job_limits)?;
-    let (stdin, stdin_writer) = pipe()?;
-    let (stdout, stdout_writer) = pipe()?;
-    let (stderr, stderr_writer) = pipe()?;
-    noninheritable(&stdin_writer)?;
-    noninheritable(&stdout)?;
-    noninheritable(&stderr)?;
+    control: &ExecutionControl<'_>,
+    hooks: &NativeHooks<'_>,
+) -> LaunchResult {
+    let Ok(job) = (hooks.create_job)(job_limits) else {
+        return LaunchResult::ConfigFailed;
+    };
+    let Ok((stdin, stdin_writer)) = pipe() else {
+        return LaunchResult::PrepOrSpawnFailed;
+    };
+    let Ok((stdout, stdout_writer)) = pipe() else {
+        return LaunchResult::PrepOrSpawnFailed;
+    };
+    let Ok((stderr, stderr_writer)) = pipe() else {
+        return LaunchResult::PrepOrSpawnFailed;
+    };
+    if noninheritable(&stdin_writer).is_err()
+        || noninheritable(&stdout).is_err()
+        || noninheritable(&stderr).is_err()
+    {
+        return LaunchResult::PrepOrSpawnFailed;
+    }
     // The child receives an EOF-only stdin pipe.
     drop(stdin_writer);
     let handles = [raw(&stdin), raw(&stdout_writer), raw(&stderr_writer)];
     let jobs = [raw(&job)];
-    let attributes = Attributes::new(&handles, &jobs)?;
+    let Ok(attributes) = Attributes::new(&handles, &jobs) else {
+        return LaunchResult::PrepOrSpawnFailed;
+    };
+    // Recheck cancellation and deadline after resource/pipe/attribute
+    // preparation and as close as practical to CreateProcessW.
+    (hooks.before_spawn)(control);
+    if let Some(stop) = stop_intent(control) {
+        let reason = match stop {
+            Termination::Cancelled => NotStarted::Cancelled,
+            Termination::TimedOut => NotStarted::DeadlineElapsed,
+            Termination::Exited(_) => unreachable!(),
+        };
+        return LaunchResult::StoppedBeforeLaunch(reason);
+    }
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -442,7 +515,7 @@ fn launch(
         )
     } == 0
     {
-        return Err(io::Error::last_os_error());
+        return LaunchResult::PrepOrSpawnFailed;
     }
     // SAFETY: successful creation returned owned process and thread handles.
     let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
@@ -452,12 +525,13 @@ fn launch(
     drop(stdin);
     drop(stdout_writer);
     drop(stderr_writer);
-    Ok(Child {
+    LaunchResult::Spawned(Child {
         job,
         process,
         thread,
         stdout: PipeReader::new(stdout),
         stderr: PipeReader::new(stderr),
+        cleaned_up: false,
     })
 }
 
@@ -490,7 +564,7 @@ impl Child {
         }
     }
 
-    fn empty_job(&self) -> io::Result<bool> {
+    fn accounting(&self) -> io::Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
         let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         // SAFETY: initialized matching accounting structure and live job.
         if unsafe {
@@ -505,8 +579,29 @@ impl Child {
         {
             Err(io::Error::last_os_error())
         } else {
-            Ok(info.ActiveProcesses == 0)
+            Ok(info)
         }
+    }
+
+    fn empty_job(&self) -> io::Result<bool> {
+        self.accounting().map(|info| info.ActiveProcesses == 0)
+    }
+
+    /// Capture Windows job CPU accounting before closing the job handle.
+    /// Reported as `Partial` because Windows Job Objects do not expose
+    /// Linux-equivalent cgroup OOM/fork-denial/throttle counters here.
+    fn read_metrics(&self) -> MetricObservation {
+        let Ok(info) = self.accounting() else {
+            return MetricObservation::Unavailable;
+        };
+        if info.TotalUserTime < 0 || info.TotalKernelTime < 0 {
+            return MetricObservation::Unavailable;
+        }
+        let total_100ns = (info.TotalUserTime as u64).saturating_add(info.TotalKernelTime as u64);
+        MetricObservation::Partial(ObservedResourceMetrics {
+            cpu_usage_us: Some(total_100ns / 10),
+            ..Default::default()
+        })
     }
 
     /// Retain handles to the live member snapshot before terminating it.
@@ -577,18 +672,19 @@ impl Child {
         Ok(handles)
     }
 
-    fn cleanup(&mut self, capture: &mut CaptureBuffer) -> Cleanup {
-        let until = Instant::now() + CLEANUP_GRACE;
-        let members = self.member_handles();
+    fn cleanup(&mut self, capture: &mut CaptureBuffer, hooks: &NativeHooks<'_>) -> Cleanup {
+        if self.cleaned_up {
+            return Cleanup::Unconfirmed;
+        }
+        self.cleaned_up = true;
+        let until = Instant::now() + hooks.cleanup_grace;
+        let members = (hooks.snapshot_members)(self);
         let mut terminate_ok = true;
-        if !matches!(self.empty_job(), Ok(true)) {
-            // SAFETY: terminate only processes assigned to our unnamed job.
-            // KILL_ON_JOB_CLOSE remains the last-resort RAII guard.
-            if unsafe { TerminateJobObject(raw(&self.job), 1) } == 0
-                && !matches!(self.empty_job(), Ok(true))
-            {
-                terminate_ok = false;
-            }
+        if !matches!(self.empty_job(), Ok(true))
+            && (hooks.terminate_job)(&self.job) == 0
+            && !matches!(self.empty_job(), Ok(true))
+        {
+            terminate_ok = false;
         }
         loop {
             let progressed = self.drain(capture);
@@ -611,7 +707,10 @@ impl Child {
                 };
             }
             if !progressed {
-                thread::sleep(POLL);
+                let remaining = until.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    thread::sleep(POLL.min(remaining));
+                }
             }
         }
     }
@@ -640,27 +739,88 @@ pub(crate) fn execute(
     job_limits: JobLimits,
     request: &ValidatedRequest,
     control: &ExecutionControl<'_>,
-) -> BackendReport {
+) -> (BackendOutcome, bool) {
+    execute_with_hooks(program, job_limits, request, control, &default_hooks())
+}
+
+fn execute_with_hooks(
+    program: &ApprovedProgram,
+    job_limits: JobLimits,
+    request: &ValidatedRequest,
+    control: &ExecutionControl<'_>,
+    hooks: &NativeHooks<'_>,
+) -> (BackendOutcome, bool) {
+    let requested = to_configured_limits(job_limits);
     let Ok(mut capture) = CaptureBuffer::new(request.limits().output_bytes) else {
-        return BackendReport::NotStarted(NotStarted::SpawnFailed);
+        return (
+            BackendOutcome {
+                report: BackendReport::NotStarted(NotStarted::SpawnFailed),
+                resources: ResourceEvidence::requested_not_started(Some(requested)),
+            },
+            true,
+        );
     };
     let Ok(command) = program.command_line(request.args()) else {
-        return BackendReport::NotStarted(NotStarted::SpawnFailed);
+        return (
+            BackendOutcome {
+                report: BackendReport::NotStarted(NotStarted::SpawnFailed),
+                resources: ResourceEvidence::requested_not_started(Some(requested)),
+            },
+            true,
+        );
     };
     if let Some(stop) = stop_intent(control) {
-        return BackendReport::NotStarted(match stop {
-            Termination::Cancelled => NotStarted::Cancelled,
-            Termination::TimedOut => NotStarted::DeadlineElapsed,
-            Termination::Exited(_) => unreachable!(),
-        });
+        return (
+            BackendOutcome {
+                report: BackendReport::NotStarted(match stop {
+                    Termination::Cancelled => NotStarted::Cancelled,
+                    Termination::TimedOut => NotStarted::DeadlineElapsed,
+                    Termination::Exited(_) => unreachable!(),
+                }),
+                resources: ResourceEvidence::requested_not_started(Some(requested)),
+            },
+            true,
+        );
     }
-    let Ok(mut child) = launch(program, job_limits, command) else {
-        return BackendReport::NotStarted(NotStarted::SpawnFailed);
+    let mut child = match launch_with_hooks(program, job_limits, command, control, hooks) {
+        LaunchResult::Spawned(child) => child,
+        LaunchResult::ConfigFailed => {
+            return (
+                BackendOutcome {
+                    report: BackendReport::NotStarted(NotStarted::SpawnFailed),
+                    resources: ResourceEvidence::configuration_failed(requested),
+                },
+                true,
+            );
+        }
+        LaunchResult::PrepOrSpawnFailed => {
+            return (
+                BackendOutcome {
+                    report: BackendReport::NotStarted(NotStarted::SpawnFailed),
+                    resources: ResourceEvidence::configured(
+                        requested,
+                        MetricObservation::Unavailable,
+                    ),
+                },
+                true,
+            );
+        }
+        LaunchResult::StoppedBeforeLaunch(reason) => {
+            return (
+                BackendOutcome {
+                    report: BackendReport::NotStarted(reason),
+                    resources: ResourceEvidence::configured(
+                        requested,
+                        MetricObservation::Unavailable,
+                    ),
+                },
+                true,
+            );
+        }
     };
     let termination = if let Some(stop) = stop_intent(control) {
         Some(stop)
-    // SAFETY: the primary thread is owned and initially suspended.
-    } else if unsafe { ResumeThread(raw(&child.thread)) } != 1 {
+    } else if (hooks.resume_thread)(&child.thread) != 1 {
         None
     } else {
         loop {
@@ -683,21 +843,55 @@ pub(crate) fn execute(
             }
         }
     };
-    let cleanup = child.cleanup(&mut capture);
+    let cleanup = child.cleanup(&mut capture, hooks);
+    let metrics = child.read_metrics();
     let output = Output::Captured(capture.finish(child.stdout.eof && child.stderr.eof));
-    match termination {
+    let resources = ResourceEvidence::configured(requested, metrics);
+    let reusable = cleanup == Cleanup::Confirmed && termination.is_some();
+    let report = match termination {
         Some(termination) => BackendReport::Terminated {
             termination,
             cleanup,
             output,
         },
         None => BackendReport::Indeterminate { output },
-    }
+    };
+    (BackendOutcome { report, resources }, reusable)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::WindowsBackend;
+    use aer_protocol::{Isolation, Limits, Network, Request, Requirements};
+    use aer_runtime::{AuthorizationError, Backend, CancellationToken, ConfigStatus};
+
+    fn test_backend() -> WindowsBackend {
+        WindowsBackend::new(
+            "self".into(),
+            std::env::current_exe().unwrap(),
+            std::env::current_dir().unwrap(),
+            vec![("SystemRoot".into(), std::env::var("SystemRoot").unwrap())],
+        )
+        .unwrap()
+    }
+
+    fn list_request() -> ValidatedRequest {
+        Request {
+            program: "self".into(),
+            args: vec!["--list".into()],
+            requirements: Requirements {
+                isolation: Isolation::TrustedLocal,
+                network: Network::Inherit,
+            },
+            limits: Limits {
+                timeout_ms: 10_000,
+                output_bytes: 65_536,
+            },
+        }
+        .validate()
+        .unwrap()
+    }
 
     #[test]
     fn job_object_applies_and_reads_back_all_hardening_and_cpu_caps() {
@@ -723,5 +917,228 @@ mod tests {
         list.assigned = 2;
         list.listed = 2;
         assert_eq!(validate_member_snapshot(&list).unwrap(), 2);
+    }
+
+    #[test]
+    fn job_config_failure_reports_failed_config_and_stays_reusable() {
+        fn fail_job(_: JobLimits) -> io::Result<OwnedHandle> {
+            Err(io::Error::other("injected job readback mismatch"))
+        }
+
+        let backend = test_backend();
+        let req = list_request();
+        let token = CancellationToken::default();
+        let control = ExecutionControl::new(Instant::now() + Duration::from_secs(5), &token);
+        let hooks = NativeHooks {
+            create_job: fail_job,
+            ..default_hooks()
+        };
+        let (outcome, reusable) = execute_with_hooks(
+            backend.program("self").unwrap(),
+            backend.job_limits(),
+            &req,
+            &control,
+            &hooks,
+        );
+        assert!(reusable);
+        assert!(matches!(
+            outcome.report,
+            BackendReport::NotStarted(NotStarted::SpawnFailed)
+        ));
+        assert_eq!(outcome.resources.config_status, ConfigStatus::Failed);
+        assert_eq!(outcome.resources.configured, None);
+        assert_eq!(outcome.resources.observed, MetricObservation::Unavailable);
+    }
+
+    #[test]
+    fn cancellation_after_prep_before_spawn_reports_not_started_and_stays_reusable() {
+        let backend = test_backend();
+        let req = list_request();
+        let token = CancellationToken::default();
+        let cancel_on_prep = |_: &ExecutionControl<'_>| token.cancel();
+        let control = ExecutionControl::new(Instant::now() + Duration::from_secs(5), &token);
+        let hooks = NativeHooks {
+            before_spawn: &cancel_on_prep,
+            ..default_hooks()
+        };
+        let (outcome, reusable) = execute_with_hooks(
+            backend.program("self").unwrap(),
+            backend.job_limits(),
+            &req,
+            &control,
+            &hooks,
+        );
+        assert!(reusable);
+        assert!(matches!(
+            outcome.report,
+            BackendReport::NotStarted(NotStarted::Cancelled)
+        ));
+        assert_eq!(outcome.resources.config_status, ConfigStatus::Configured);
+        assert_eq!(outcome.resources.observed, MetricObservation::Unavailable);
+    }
+
+    #[test]
+    fn deadline_expiration_after_prep_before_spawn_reports_not_started_and_stays_reusable() {
+        let backend = test_backend();
+        let req = list_request();
+        let token = CancellationToken::default();
+        let expire_on_prep = |ctrl: &ExecutionControl<'_>| {
+            while !ctrl.deadline_elapsed() {
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let control = ExecutionControl::new(Instant::now() + Duration::from_millis(15), &token);
+        let hooks = NativeHooks {
+            before_spawn: &expire_on_prep,
+            ..default_hooks()
+        };
+        let (outcome, reusable) = execute_with_hooks(
+            backend.program("self").unwrap(),
+            backend.job_limits(),
+            &req,
+            &control,
+            &hooks,
+        );
+        assert!(reusable);
+        assert!(matches!(
+            outcome.report,
+            BackendReport::NotStarted(NotStarted::DeadlineElapsed)
+        ));
+        assert_eq!(outcome.resources.config_status, ConfigStatus::Configured);
+        assert_eq!(outcome.resources.observed, MetricObservation::Unavailable);
+    }
+
+    #[test]
+    fn resume_thread_failure_cleans_up_and_quarantines_backend() {
+        fn fail_resume(_: &OwnedHandle) -> u32 {
+            u32::MAX
+        }
+
+        let mut backend = test_backend();
+        let req = list_request();
+        let token = CancellationToken::default();
+        let control = ExecutionControl::new(Instant::now() + Duration::from_secs(5), &token);
+        let hooks = NativeHooks {
+            resume_thread: fail_resume,
+            ..default_hooks()
+        };
+        let (outcome, reusable) = execute_with_hooks(
+            backend.program("self").unwrap(),
+            backend.job_limits(),
+            &req,
+            &control,
+            &hooks,
+        );
+        assert!(!reusable);
+        assert!(matches!(
+            outcome.report,
+            BackendReport::Indeterminate { .. }
+        ));
+        backend.set_quarantined(!reusable);
+        assert!(backend.is_quarantined());
+        assert_eq!(
+            backend.authorize(&req),
+            Err(AuthorizationError::BackendUnavailable)
+        );
+    }
+
+    #[test]
+    fn snapshot_failure_and_terminate_failure_unconfirm_cleanup_and_quarantine() {
+        fn fail_snapshot(_: &Child) -> io::Result<Vec<OwnedHandle>> {
+            Err(io::Error::other("injected snapshot failure"))
+        }
+
+        let mut backend = test_backend();
+        let req = list_request();
+        let token = CancellationToken::default();
+        let control = ExecutionControl::new(Instant::now() + Duration::from_secs(5), &token);
+        let hooks = NativeHooks {
+            snapshot_members: fail_snapshot,
+            cleanup_grace: Duration::from_millis(50),
+            ..default_hooks()
+        };
+        let (outcome, reusable) = execute_with_hooks(
+            backend.program("self").unwrap(),
+            backend.job_limits(),
+            &req,
+            &control,
+            &hooks,
+        );
+        assert!(!reusable);
+        assert!(matches!(
+            outcome.report,
+            BackendReport::Terminated {
+                cleanup: Cleanup::Unconfirmed,
+                ..
+            }
+        ));
+        backend.set_quarantined(!reusable);
+        assert_eq!(
+            backend.authorize(&req),
+            Err(AuthorizationError::BackendUnavailable)
+        );
+    }
+
+    #[test]
+    fn terminate_job_failure_on_live_child_unconfirms_and_quarantines() {
+        fn fail_terminate(_: &OwnedHandle) -> i32 {
+            0
+        }
+
+        let mut backend = test_backend();
+        let program = backend.program("self").unwrap();
+        let req = list_request();
+        let token = CancellationToken::default();
+        let control = ExecutionControl::new(Instant::now() + Duration::from_secs(5), &token);
+        let command = program.command_line(req.args()).unwrap();
+        // Child is born suspended (live in job, ActiveProcesses == 1).
+        let LaunchResult::Spawned(mut child) = launch_with_hooks(
+            program,
+            backend.job_limits(),
+            command,
+            &control,
+            &default_hooks(),
+        ) else {
+            panic!("expected spawned child");
+        };
+        let mut capture = CaptureBuffer::new(4096).unwrap();
+        let hooks = NativeHooks {
+            terminate_job: fail_terminate,
+            cleanup_grace: Duration::from_millis(30),
+            ..default_hooks()
+        };
+        assert_eq!(child.cleanup(&mut capture, &hooks), Cleanup::Unconfirmed);
+        backend.set_quarantined(true);
+        assert!(backend.is_quarantined());
+        assert_eq!(
+            backend.authorize(&req),
+            Err(AuthorizationError::BackendUnavailable)
+        );
+        // Dropping `child` closes the job handle with KILL_ON_JOB_CLOSE.
+        drop(child);
+    }
+
+    #[test]
+    fn duplicate_cleanup_on_child_is_prevented() {
+        let backend = test_backend();
+        let program = backend.program("self").unwrap();
+        let req = list_request();
+        let token = CancellationToken::default();
+        let control = ExecutionControl::new(Instant::now() + Duration::from_secs(5), &token);
+        let command = program.command_line(req.args()).unwrap();
+        let LaunchResult::Spawned(mut child) = launch_with_hooks(
+            program,
+            backend.job_limits(),
+            command,
+            &control,
+            &default_hooks(),
+        ) else {
+            panic!("expected spawned child");
+        };
+        let mut capture = CaptureBuffer::new(4096).unwrap();
+        let hooks = default_hooks();
+        assert_eq!(child.cleanup(&mut capture, &hooks), Cleanup::Confirmed);
+        // Second cleanup attempt must fail closed instead of re-terminating.
+        assert_eq!(child.cleanup(&mut capture, &hooks), Cleanup::Unconfirmed);
     }
 }
