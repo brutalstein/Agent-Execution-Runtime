@@ -661,11 +661,20 @@ fn mcp_reports_consistency_guarantee_and_invalidates_cache_on_execute() {
 
     let cfg_path = ws.join("config.toml");
     let mut cfg = OperatorConfig::trusted_local();
-    let mut env_map = BTreeMap::new();
-    #[cfg(windows)]
-    if let Ok(sr) = std::env::var("SystemRoot") {
-        env_map.insert("SystemRoot".into(), sr);
-    }
+    let env_map: BTreeMap<String, String> = {
+        #[cfg(windows)]
+        {
+            std::env::var("SystemRoot")
+                .ok()
+                .map(|sr| ("SystemRoot".to_string(), sr))
+                .into_iter()
+                .collect()
+        }
+        #[cfg(not(windows))]
+        {
+            BTreeMap::new()
+        }
+    };
     cfg.programs.insert(
         "aer".into(),
         ApprovedProgramConfig {
