@@ -1,0 +1,31 @@
+# Roadmap and exit gates
+
+A milestone is complete only when its evidence exists for the exact reviewed commit. Never waive a gate to increase a score.
+
+## Phase 0: foundation
+
+- Pinned toolchain, locked Rust workspace and cross-OS CI.
+- Bounded request validation, fail-closed admission and exhaustive lifecycle transition tests.
+- CLI doctor and dry-run plan; no execution claim.
+- Research, threat model, semantic contract and evidence rules.
+- Gate: all CI jobs green; no known blocking contract defect; review limitations. Until then status is candidate.
+
+## Phase 1: first trusted-local execution
+
+Implement a minimal, explicit local direct-exec path; reject untrusted callers. Define executable/cwd/env authorization, native argument fidelity, no-shell default, bounded streaming, timeout/cancellation, real exit status, cleanup and indeterminate outcomes. Windows and Unix process-tree containment need native tests; never represent that containment as a sandbox. Wire schemas and golden fixtures only when real semantics exist. Gate: native CI proves no false success, bounded output and cleanup on every claimed platform, including descendant-held pipes and failure injection.
+
+## Phase 2: verified isolation and portability
+
+Evaluate OS-native and existing sandbox backends. Verify required read/write/network restrictions and lifecycle behavior for each platform, including symlink/junction escape and network bypass tests. Gate: reject unsupported restrictions and pass negative tests; declare limitations and supported environments precisely.
+
+## Phase 3: agent adapter and interoperability
+
+Use the official MCP SDK, negotiate protocol/capabilities, implement cancellation and progress with bounded tool outputs. Validate with real clients; preserve host permission checks. Gate: recorded tool discovery, successful tasks and failure behavior with pinned clients. Add independent wire conformance implementation before calling the contract interoperable.
+
+## Phase 4: performance and context
+
+Benchmark the unoptimized backend first. Add adaptive routing, bounded raw artifacts and conservative cache only with equivalence tests. Add incremental context only when client state is known. Gate: no correctness regression, statistically supported end-to-end gains versus pinned Fastsh/RTK/native baselines.
+
+## Phase 5: distribution and enterprise readiness
+
+Reproducible or documented build provenance, signed artifacts where applicable, security review, SBOM/dependency audit, compatibility policy, migration and operational controls, remote/tenant isolation. Gate: evidence-based release checklist. No enterprise-ready claims without these tests and operational evidence.

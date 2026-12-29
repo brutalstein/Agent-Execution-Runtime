@@ -1,0 +1,33 @@
+# Architecture decisions (2026-12-29)
+
+Status: phase 0 decisions, subject to evidence-driven revision.
+
+## ADR-0001: Separate semantic protocol from transport
+
+AER defines what execution, capabilities, authorization and results mean. MCP, CLI and future SDK/remote interfaces adapt those semantics. The current contract is in-process only; no JSON wire compatibility is advertised. A wire spec needs version negotiation, size limits at decode time, schema fixtures, and at least two interoperable implementations.
+
+## ADR-0002: Correctness before optimization
+
+Use direct program + argument vectors and the native tool when equivalence is not established. No shell parser in phase 0. A later explicit shell operation must select the actual shell and preserve its semantics. Platform-specific command quoting and executable resolution require conformance tests. An execution which may have started is never silently retried on another backend. A failed or indeterminate side effect is not equivalent to a safe retry.
+
+## ADR-0003: Fail closed
+
+An operator policy grants permissions independently of agent intent. Required capabilities must be both declared and independently verified. Unsupported security, timeout, output or process-tree requirements cause rejection, not downgrade. Job Objects, process groups, working directories and path normalization alone do not constitute a sandbox.
+
+## ADR-0004: Small Rust workspace
+
+Rust 2024 with pinned 1.101.0 and locked dependency resolution; no third-party crates in phase 0. The protocol crate owns pure, transport-independent data and rules; CLI depends on protocol, never vice versa. Unsafe is forbidden in these crates. Native OS bindings, if justified, will live in narrow audited backend crates with explicit safety contracts. Introduce abstractions only after a real consumer exists.
+
+## ADR-0005: No speculative caching
+
+Future cache eligibility requires declared and verified inputs, executable identity, platform/environment, policy, and a sound invalidation model. Unknown or side-effecting operations are ineligible. Preserve raw byte artifacts before optional lossy summaries. Report measured and estimated metrics separately.
+
+## Target dependency direction
+
+Clients -> adapters -> runtime -> protocol + policy -> backend interface -> verified platform backends.
+
+The artifact store, scheduler, context engine, cache and remote execution adapters are later milestones, not empty phase-0 crates. Backend capability selection cannot override the operator's policy.
+
+## ADR-0006: Licensing
+
+The repository already has an MIT license. Preserve it; evaluate new dependencies and notices before adding them. Any change in project license requires an explicit maintainer decision.

@@ -1,0 +1,18 @@
+[package]
+name = "aer-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "aer"
+path = "src/main.rs"
+
+[dependencies]
+aer-protocol = { path = "../protocol" }
+
+[lints]
+workspace = true
