@@ -42,10 +42,8 @@ fn flags(fd: &OwnedFd) -> libc::c_int {
 
 #[test]
 fn ambient_file_and_socket_descriptors_are_not_inherited() {
-    let workspace = Workspace(std::env::temp_dir().join(format!(
-        "aer-inherit-{}",
-        std::process::id()
-    )));
+    let workspace =
+        Workspace(std::env::temp_dir().join(format!("aer-inherit-{}", std::process::id())));
     fs::create_dir(&workspace.0).unwrap();
     let file = File::create(workspace.0.join("synthetic-file")).unwrap();
     let (socket, _peer) = UnixStream::pair().unwrap();
