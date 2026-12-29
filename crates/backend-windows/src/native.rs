@@ -25,12 +25,19 @@ use windows_sys::Win32::{
     Storage::FileSystem::ReadFile,
     System::{
         JobObjects::{
-            CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-            JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
-            JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-            TerminateJobObject,
+            CreateJobObjectW, IsProcessInJob, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
+            JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT_DESKTOP,
+            JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
+            JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES,
+            JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS,
+            JOB_OBJECT_UILIMIT_WRITECLIPBOARD, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+            JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+            JobObjectBasicProcessIdList, JobObjectBasicUIRestrictions,
+            JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
         Memory::{GetProcessHeap, HeapAlloc, HeapFree},
         Pipes::{CreatePipe, PeekNamedPipe},
@@ -46,7 +53,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{JobLimits, WindowsBackend};
+use crate::{JobLimits, config::ApprovedProgram};
 
 const POLL: Duration = Duration::from_millis(2);
 const CLEANUP_GRACE: Duration = Duration::from_secs(2);
@@ -104,6 +111,7 @@ fn new_job(quota: JobLimits) -> io::Result<OwnedHandle> {
     let job = unsafe { OwnedHandle::from_raw_handle(handle) };
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     let flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
         | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
         | JOB_OBJECT_LIMIT_JOB_MEMORY;
     limits.BasicLimitInformation.LimitFlags = flags;
@@ -140,6 +148,91 @@ fn new_job(quota: JobLimits) -> io::Result<OwnedHandle> {
         || observed.JobMemoryLimit != quota.committed_bytes()
     {
         return Err(io::Error::other("job limit readback mismatch"));
+    }
+
+    // Defense-in-depth UI restrictions: prevent child processes from reading
+    // or mutating the host clipboard, desktop, display settings, or shutdown
+    // state. Not a security sandbox.
+    let ui_flags = JOB_OBJECT_UILIMIT_DESKTOP
+        | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+        | JOB_OBJECT_UILIMIT_EXITWINDOWS
+        | JOB_OBJECT_UILIMIT_GLOBALATOMS
+        | JOB_OBJECT_UILIMIT_HANDLES
+        | JOB_OBJECT_UILIMIT_READCLIPBOARD
+        | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+        | JOB_OBJECT_UILIMIT_WRITECLIPBOARD;
+    let ui_limits = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+        UIRestrictionsClass: ui_flags,
+    };
+    // SAFETY: initialized UI restriction struct and matching information class.
+    if unsafe {
+        SetInformationJobObject(
+            raw(&job),
+            JobObjectBasicUIRestrictions,
+            (&ui_limits as *const JOBOBJECT_BASIC_UI_RESTRICTIONS).cast(),
+            size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut observed_ui = JOBOBJECT_BASIC_UI_RESTRICTIONS::default();
+    // SAFETY: matching information class and writable buffer.
+    if unsafe {
+        QueryInformationJobObject(
+            raw(&job),
+            JobObjectBasicUIRestrictions,
+            (&mut observed_ui as *mut JOBOBJECT_BASIC_UI_RESTRICTIONS).cast(),
+            size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if observed_ui.UIRestrictionsClass != ui_flags {
+        return Err(io::Error::other("job UI restriction readback mismatch"));
+    }
+
+    if let Some(percent) = quota.cpu_rate_percent() {
+        let cpu_flags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+        let cpu_rate = percent * 100;
+        let mut cpu = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+            ControlFlags: cpu_flags,
+            ..Default::default()
+        };
+        cpu.Anonymous.CpuRate = cpu_rate;
+        // SAFETY: initialized CPU rate structure and matching information class.
+        if unsafe {
+            SetInformationJobObject(
+                raw(&job),
+                JobObjectCpuRateControlInformation,
+                (&cpu as *const JOBOBJECT_CPU_RATE_CONTROL_INFORMATION).cast(),
+                size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut observed_cpu = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
+        // SAFETY: matching information class and writable buffer.
+        if unsafe {
+            QueryInformationJobObject(
+                raw(&job),
+                JobObjectCpuRateControlInformation,
+                (&mut observed_cpu as *mut JOBOBJECT_CPU_RATE_CONTROL_INFORMATION).cast(),
+                size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: HARD_CAP mode populates the CpuRate union field.
+        let observed_rate = unsafe { observed_cpu.Anonymous.CpuRate };
+        if observed_cpu.ControlFlags != cpu_flags || observed_rate != cpu_rate {
+            return Err(io::Error::other("job CPU rate readback mismatch"));
+        }
     }
     Ok(job)
 }
@@ -303,8 +396,12 @@ struct Child {
     stderr: PipeReader,
 }
 
-fn launch(config: &WindowsBackend, mut command: Vec<u16>) -> io::Result<Child> {
-    let job = new_job(config.job_limits())?;
+fn launch(
+    program: &ApprovedProgram,
+    job_limits: JobLimits,
+    mut command: Vec<u16>,
+) -> io::Result<Child> {
+    let job = new_job(job_limits)?;
     let (stdin, stdin_writer) = pipe()?;
     let (stdout, stdout_writer) = pipe()?;
     let (stderr, stderr_writer) = pipe()?;
@@ -329,7 +426,7 @@ fn launch(config: &WindowsBackend, mut command: Vec<u16>) -> io::Result<Child> {
     // The child is born in the job before any user-mode code can run.
     if unsafe {
         CreateProcessW(
-            config.executable().as_ptr(),
+            program.executable().as_ptr(),
             command.as_mut_ptr(),
             null(),
             null(),
@@ -338,8 +435,8 @@ fn launch(config: &WindowsBackend, mut command: Vec<u16>) -> io::Result<Child> {
                 | CREATE_NO_WINDOW
                 | CREATE_UNICODE_ENVIRONMENT
                 | EXTENDED_STARTUPINFO_PRESENT,
-            config.environment().as_ptr().cast(),
-            config.cwd().as_ptr(),
+            program.environment().as_ptr().cast(),
+            program.cwd().as_ptr(),
             &startup.StartupInfo,
             &mut info,
         )
@@ -436,10 +533,7 @@ impl Child {
         {
             return Err(io::Error::last_os_error());
         }
-        let count = list.listed as usize;
-        if count > MAX_JOB_MEMBERS || list.assigned != list.listed {
-            return Err(io::Error::other("incomplete job member snapshot"));
-        }
+        let count = validate_member_snapshot(&list)?;
         // SAFETY: root handle is owned throughout cleanup.
         let root_pid = unsafe { GetProcessId(raw(&self.process)) };
         if root_pid == 0 {
@@ -486,10 +580,15 @@ impl Child {
     fn cleanup(&mut self, capture: &mut CaptureBuffer) -> Cleanup {
         let until = Instant::now() + CLEANUP_GRACE;
         let members = self.member_handles();
+        let mut terminate_ok = true;
         if !matches!(self.empty_job(), Ok(true)) {
             // SAFETY: terminate only processes assigned to our unnamed job.
             // KILL_ON_JOB_CLOSE remains the last-resort RAII guard.
-            unsafe { TerminateJobObject(raw(&self.job), 1) };
+            if unsafe { TerminateJobObject(raw(&self.job), 1) } == 0
+                && !matches!(self.empty_job(), Ok(true))
+            {
+                terminate_ok = false;
+            }
         }
         loop {
             let progressed = self.drain(capture);
@@ -501,11 +600,11 @@ impl Child {
                     unsafe { WaitForSingleObject(raw(handle), 0) == WAIT_OBJECT_0 }
                 })
             });
-            if empty && exited && observed_members_exited && self.streams_done() {
+            if terminate_ok && empty && exited && observed_members_exited && self.streams_done() {
                 return Cleanup::Confirmed;
             }
             if Instant::now() >= until {
-                return if empty && exited && observed_members_exited {
+                return if terminate_ok && empty && exited && observed_members_exited {
                     Cleanup::Confirmed
                 } else {
                     Cleanup::Unconfirmed
@@ -516,6 +615,14 @@ impl Child {
             }
         }
     }
+}
+
+fn validate_member_snapshot(list: &JobProcessList) -> io::Result<usize> {
+    let count = list.listed as usize;
+    if count > MAX_JOB_MEMBERS || list.assigned != list.listed {
+        return Err(io::Error::other("incomplete job member snapshot"));
+    }
+    Ok(count)
 }
 
 fn stop_intent(control: &ExecutionControl<'_>) -> Option<Termination> {
@@ -529,14 +636,15 @@ fn stop_intent(control: &ExecutionControl<'_>) -> Option<Termination> {
 }
 
 pub(crate) fn execute(
-    config: &WindowsBackend,
+    program: &ApprovedProgram,
+    job_limits: JobLimits,
     request: &ValidatedRequest,
     control: &ExecutionControl<'_>,
 ) -> BackendReport {
     let Ok(mut capture) = CaptureBuffer::new(request.limits().output_bytes) else {
         return BackendReport::NotStarted(NotStarted::SpawnFailed);
     };
-    let Ok(command) = config.command_line(request.args()) else {
+    let Ok(command) = program.command_line(request.args()) else {
         return BackendReport::NotStarted(NotStarted::SpawnFailed);
     };
     if let Some(stop) = stop_intent(control) {
@@ -546,7 +654,7 @@ pub(crate) fn execute(
             Termination::Exited(_) => unreachable!(),
         });
     }
-    let Ok(mut child) = launch(config, command) else {
+    let Ok(mut child) = launch(program, job_limits, command) else {
         return BackendReport::NotStarted(NotStarted::SpawnFailed);
     };
     let termination = if let Some(stop) = stop_intent(control) {
@@ -568,7 +676,10 @@ pub(crate) fn execute(
                 break Some(stop);
             }
             if !progressed {
-                thread::sleep(POLL);
+                let remaining = control.remaining();
+                if !remaining.is_zero() {
+                    thread::sleep(POLL.min(remaining));
+                }
             }
         }
     };
@@ -581,5 +692,36 @@ pub(crate) fn execute(
             output,
         },
         None => BackendReport::Indeterminate { output },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_object_applies_and_reads_back_all_hardening_and_cpu_caps() {
+        let base = JobLimits::new(8, 128 * 1024 * 1024).unwrap();
+        assert!(new_job(base).is_ok());
+        for percent in [1, 25, 100] {
+            let capped = base.with_cpu_rate_percent(percent).unwrap();
+            assert!(new_job(capped).is_ok(), "cpu cap {percent}% failed");
+        }
+    }
+
+    #[test]
+    fn incomplete_or_oversized_member_snapshot_is_rejected() {
+        let mut list = JobProcessList {
+            assigned: 2,
+            listed: 1,
+            pids: [0; MAX_JOB_MEMBERS],
+        };
+        assert!(validate_member_snapshot(&list).is_err());
+        list.assigned = (MAX_JOB_MEMBERS + 1) as u32;
+        list.listed = (MAX_JOB_MEMBERS + 1) as u32;
+        assert!(validate_member_snapshot(&list).is_err());
+        list.assigned = 2;
+        list.listed = 2;
+        assert_eq!(validate_member_snapshot(&list).unwrap(), 2);
     }
 }

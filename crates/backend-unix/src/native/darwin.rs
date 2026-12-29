@@ -15,7 +15,7 @@ use std::{
 
 use aer_protocol::ValidatedRequest;
 
-use crate::UnixBackend;
+use crate::config::ApprovedProgram;
 
 // Apple's public Darwin sys/spawn.h defines SETSID as 0x0400.
 // libc 0.2.192 does not export this Darwin constant.
@@ -201,14 +201,17 @@ fn pointers(strings: &[CString]) -> Vec<*mut libc::c_char> {
         .collect()
 }
 
-pub(super) fn launch(config: &UnixBackend, request: &ValidatedRequest) -> io::Result<NativeChild> {
-    let cwd = CString::new(config.cwd().as_os_str().as_bytes()).map_err(io::Error::other)?;
-    let mut args = vec![config.executable().clone()];
+pub(super) fn launch(
+    program: &ApprovedProgram,
+    request: &ValidatedRequest,
+) -> io::Result<NativeChild> {
+    let cwd = CString::new(program.cwd().as_os_str().as_bytes()).map_err(io::Error::other)?;
+    let mut args = vec![program.executable().clone()];
     for arg in request.args() {
         args.push(CString::new(arg.as_bytes()).map_err(io::Error::other)?);
     }
     let argv = pointers(&args);
-    let environment = pointers(config.environment());
+    let environment = pointers(program.environment());
     let (stdout, stdout_writer) = checked_pipe()?;
     let (stderr, stderr_writer) = checked_pipe()?;
     let attrs = Attributes::new()?;
@@ -224,7 +227,7 @@ pub(super) fn launch(config: &UnixBackend, request: &ValidatedRequest) -> io::Re
     check(unsafe {
         libc::posix_spawn(
             &mut pid,
-            config.executable().as_ptr(),
+            program.executable().as_ptr(),
             &actions.0,
             &attrs.0,
             argv.as_ptr(),

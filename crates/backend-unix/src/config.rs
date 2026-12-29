@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     ffi::CString,
+    fmt,
     fs::{self, File},
     io::Read,
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
@@ -15,36 +16,49 @@ const MAX_ENV_BYTES: usize = 65_536;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigError {
     InvalidAlias,
+    DuplicateAlias,
     InvalidExecutable,
     InvalidWorkingDirectory,
     InvalidEnvironment,
+    #[cfg(target_os = "linux")]
+    InvalidResourceGroup,
 }
 
-/// One operator-approved absolute native executable, cwd and environment.
-/// No PATH lookup or shell fallback. Trusted directories must remain trusted.
-pub struct UnixBackend {
-    alias: String,
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::InvalidAlias => "invalid program alias",
+            Self::DuplicateAlias => "program alias is already approved",
+            Self::InvalidExecutable => "invalid canonical native executable",
+            Self::InvalidWorkingDirectory => "invalid canonical working directory",
+            Self::InvalidEnvironment => "invalid explicit environment block",
+            #[cfg(target_os = "linux")]
+            Self::InvalidResourceGroup => "invalid delegated Linux cgroup v2 resource parent",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct ResourceGroupConfig {
+    pub(crate) parent: PathBuf,
+    pub(crate) limits: aer_linux_resources::ResourceLimits,
+}
+
+pub(crate) struct ApprovedProgram {
     executable: CString,
     cwd: PathBuf,
     environment: Vec<CString>,
-    unavailable: bool,
 }
 
-impl UnixBackend {
-    pub fn new(
-        alias: String,
+impl ApprovedProgram {
+    fn new(
         executable: PathBuf,
         cwd: PathBuf,
         environment: Vec<(String, String)>,
     ) -> Result<Self, ConfigError> {
-        if alias.is_empty()
-            || alias.len() > 128
-            || !alias
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err(ConfigError::InvalidAlias);
-        }
         let executable = canonical(&executable).ok_or(ConfigError::InvalidExecutable)?;
         let metadata = fs::metadata(&executable).map_err(|_| ConfigError::InvalidExecutable)?;
         if !metadata.is_file()
@@ -58,12 +72,10 @@ impl UnixBackend {
             return Err(ConfigError::InvalidWorkingDirectory);
         }
         Ok(Self {
-            alias,
             executable: CString::new(executable.as_os_str().as_bytes())
                 .map_err(|_| ConfigError::InvalidExecutable)?,
             cwd,
             environment: environment_block(environment)?,
-            unavailable: false,
         })
     }
 
@@ -80,7 +92,100 @@ impl UnixBackend {
     }
 }
 
+fn validate_alias(alias: &str) -> Result<(), ConfigError> {
+    if alias.is_empty()
+        || alias.len() > 128
+        || !alias
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(ConfigError::InvalidAlias);
+    }
+    Ok(())
+}
+
+/// Operator-approved absolute native executables, cwds and explicit
+/// environments. No PATH lookup or shell fallback. Trusted directories must
+/// remain trusted.
+pub struct UnixBackend {
+    programs: BTreeMap<String, ApprovedProgram>,
+    #[cfg(target_os = "linux")]
+    resource_group: Option<ResourceGroupConfig>,
+    unavailable: bool,
+}
+
+impl UnixBackend {
+    pub fn new(
+        alias: String,
+        executable: PathBuf,
+        cwd: PathBuf,
+        environment: Vec<(String, String)>,
+    ) -> Result<Self, ConfigError> {
+        let backend = Self {
+            programs: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            resource_group: None,
+            unavailable: false,
+        };
+        backend.approve(alias, executable, cwd, environment)
+    }
+
+    /// Approve an additional distinct program alias with its own canonical
+    /// native executable, canonical working directory and explicit environment.
+    pub fn approve(
+        mut self,
+        alias: String,
+        executable: PathBuf,
+        cwd: PathBuf,
+        environment: Vec<(String, String)>,
+    ) -> Result<Self, ConfigError> {
+        validate_alias(&alias)?;
+        if self.programs.contains_key(&alias) {
+            return Err(ConfigError::DuplicateAlias);
+        }
+        let program = ApprovedProgram::new(executable, cwd, environment)?;
+        self.programs.insert(alias, program);
+        Ok(self)
+    }
+
+    /// Configure an exclusively delegated Linux cgroup v2 parent and finite
+    /// resource limits enforced on every execution. Not a sandbox against
+    /// hostile same-UID workloads that can edit cgroup control files.
+    #[cfg(target_os = "linux")]
+    pub fn with_resource_group(
+        mut self,
+        parent: PathBuf,
+        limits: aer_linux_resources::ResourceLimits,
+    ) -> Result<Self, ConfigError> {
+        let parent = aer_linux_resources::validate_delegated_parent(&parent)
+            .map_err(|_| ConfigError::InvalidResourceGroup)?;
+        self.resource_group = Some(ResourceGroupConfig { parent, limits });
+        Ok(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn resource_limits(&self) -> Option<aer_linux_resources::ResourceLimits> {
+        self.resource_group.as_ref().map(|rg| rg.limits)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn program(&self, alias: &str) -> Option<&ApprovedProgram> {
+        self.programs.get(alias)
+    }
+}
+
 impl Backend for UnixBackend {
+    fn identity(&self) -> &'static str {
+        #[cfg(target_os = "linux")]
+        {
+            "aer-backend-unix-linux"
+        }
+        #[cfg(target_os = "macos")]
+        {
+            "aer-backend-unix-darwin"
+        }
+    }
+
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
             direct_exec: true,
@@ -97,7 +202,7 @@ impl Backend for UnixBackend {
         if self.unavailable {
             return Err(AuthorizationError::BackendUnavailable);
         }
-        if request.program() != self.alias {
+        if !self.programs.contains_key(request.program()) {
             return Err(AuthorizationError::ProgramNotAllowed);
         }
         Ok(())
@@ -108,10 +213,17 @@ impl Backend for UnixBackend {
         request: &ValidatedRequest,
         control: &ExecutionControl<'_>,
     ) -> BackendReport {
-        if self.authorize(request).is_err() {
+        if self.unavailable {
             return BackendReport::NotStarted(NotStarted::SpawnFailed);
         }
-        let (report, reusable) = crate::native::execute(self, request, control);
+        let Some(program) = self.programs.get(request.program()) else {
+            return BackendReport::NotStarted(NotStarted::SpawnFailed);
+        };
+        #[cfg(target_os = "linux")]
+        let (report, reusable) =
+            crate::native::execute(program, self.resource_group.as_ref(), request, control);
+        #[cfg(target_os = "macos")]
+        let (report, reusable) = crate::native::execute(program, request, control);
         self.unavailable = !reusable;
         report
     }

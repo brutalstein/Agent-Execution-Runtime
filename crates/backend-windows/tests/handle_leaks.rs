@@ -5,7 +5,7 @@ use std::{fs, path::PathBuf};
 
 use aer_backend_windows::WindowsBackend;
 use aer_protocol::{Isolation, Limits, Network, OperatorPolicy, Request, Requirements};
-use aer_runtime::{CancellationToken, NotStarted, Outcome, Runtime};
+use aer_runtime::{CancellationToken, NotStarted, Outcome, Runtime, Termination};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
 
 struct Workspace(PathBuf);
@@ -90,9 +90,26 @@ fn repeated_success_and_spawn_failure_do_not_leak_handles() {
     for _ in 0..32 {
         cycle();
     }
+    // Also verify live timeout cleanup does not leak process, thread, job,
+    // or pipe handles.
+    for _ in 0..4 {
+        let marker = workspace.0.join("timeout-ready");
+        if marker.exists() {
+            fs::remove_file(&marker).unwrap();
+        }
+        let mut req = request();
+        req.args = vec!["ready-sleep".into(), marker.to_str().unwrap().into()];
+        req.limits.timeout_ms = 500;
+        let receipt = good.execute(req, &token).unwrap();
+        assert!(marker.is_file(), "timeout must exercise a launched process");
+        assert_eq!(
+            receipt.outcome(),
+            Outcome::Terminated(Termination::TimedOut)
+        );
+    }
     let after = count_handles();
     assert_eq!(
         after, before,
-        "handle count changed across 64 supervised attempts"
+        "handle count changed across 68 supervised attempts"
     );
 }

@@ -1,6 +1,8 @@
 //! Semantic state transitions. Terminal states are immutable; the caller
 //! must serialize real state changes and record reliable evidence.
 
+use std::fmt;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionState {
     Accepted,
@@ -17,6 +19,18 @@ pub struct TransitionError {
     pub from: ExecutionState,
     pub to: ExecutionState,
 }
+
+impl fmt::Display for TransitionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid execution state transition: {:?} -> {:?}",
+            self.from, self.to
+        )
+    }
+}
+
+impl std::error::Error for TransitionError {}
 
 impl ExecutionState {
     pub fn is_terminal(self) -> bool {

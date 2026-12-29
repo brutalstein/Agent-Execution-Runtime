@@ -2,7 +2,7 @@
 
 An experimental, correctness-first foundation for portable and verifiable AI-agent execution.
 
-**Status: Phase 1c candidate.** The Windows trusted-local backend uses Job Objects; the Linux/macOS candidate uses explicitly opt-in cooperative process groups. Neither is a security sandbox. All native results are subject to exact-commit CI. CLI execution, MCP, stable wire transport and performance claims remain unimplemented.
+**Status: Phase 2d candidate.** The Windows trusted-local backend uses hardened Job Objects (active-process, committed-memory and optional CPU hard-cap limits, UI restrictions, WER crash suppression, and verified member-handle cleanup); the Linux/macOS backend uses explicitly opt-in cooperative process groups with fail-closed ambient descriptor boundaries (`close_range` on Linux 5.11+, `posix_spawn` `CLOEXEC_DEFAULT` on Darwin) and optional delegated Linux cgroup v2 resource-group integration. Neither is a security sandbox. All native results are subject to exact-commit CI. CLI execution, MCP, stable wire transport and performance claims remain unimplemented.
 
 ## Design
 

@@ -134,8 +134,13 @@ fn explicit_environment_cwd_and_closed_stdin() {
 fn output_flood_is_drained_with_one_retention_budget() {
     let result = run(&["flood"], 10_000, 1024);
     assert!(result.outcome().exited_zero(), "{result:?}");
+    assert_eq!(result.backend_id(), "aer-backend-windows");
+    assert_eq!(result.state(), aer_protocol::ExecutionState::Exited);
     let output = captured(&result);
     assert_eq!(output.retained_bytes(), 1024);
+    assert_eq!(output.stdout_total_bytes(), 64 * 4096);
+    assert_eq!(output.stderr_total_bytes(), 64 * 4096);
+    assert_eq!(output.discarded_bytes(), 128 * 4096 - 1024);
     assert!(output.truncated());
     assert!(output.streams_complete());
 }
@@ -409,4 +414,133 @@ fn removed_executable_reports_known_nonexecution() {
         Outcome::NotStarted(NotStarted::SpawnFailed)
     );
     assert!(matches!(result.output(), Output::Unavailable));
+}
+
+#[test]
+fn multi_program_allowlist_routes_independently_and_rejects_duplicates() {
+    let first = Workspace::new();
+    let second = Workspace::new();
+    fs::write(first.0.join("cwd-marker"), b"ws-one").unwrap();
+    fs::write(second.0.join("cwd-marker"), b"ws-two").unwrap();
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_aer-windows-fixture"));
+    let sysroot = std::env::var("SystemRoot").unwrap();
+    let configured = WindowsBackend::new(
+        "tool-a".into(),
+        exe.clone(),
+        first.0.clone(),
+        vec![
+            ("SystemRoot".into(), sysroot.clone()),
+            ("AER_FIXTURE_VALUE".into(), "alpha".into()),
+        ],
+    )
+    .unwrap()
+    .approve(
+        "tool-b".into(),
+        exe.clone(),
+        second.0.clone(),
+        vec![
+            ("SystemRoot".into(), sysroot.clone()),
+            ("AER_FIXTURE_VALUE".into(), "beta".into()),
+        ],
+    )
+    .unwrap();
+
+    // Duplicate alias must fail closed without mutating policy.
+    let duplicate = WindowsBackend::new(
+        "tool-a".into(),
+        exe.clone(),
+        first.0.clone(),
+        vec![("SystemRoot".into(), sysroot.clone())],
+    )
+    .unwrap()
+    .approve("tool-a".into(), exe, second.0.clone(), vec![]);
+    assert!(matches!(duplicate, Err(ConfigError::DuplicateAlias)));
+
+    let mut runtime = Runtime::new(configured, policy());
+    let token = CancellationToken::default();
+    for (alias, expected) in [("tool-a", "alpha:ws-one"), ("tool-b", "beta:ws-two")] {
+        let mut req = request(&["env-tag"], 10_000, 256);
+        req.program = alias.into();
+        let receipt = runtime.execute(req, &token).unwrap();
+        assert!(receipt.outcome().exited_zero(), "{receipt:?}");
+        assert_eq!(
+            String::from_utf8_lossy(captured(&receipt).stdout()).trim(),
+            expected
+        );
+    }
+    let mut denied = request(&["env-tag"], 10_000, 256);
+    denied.program = "tool-c".into();
+    assert_eq!(
+        runtime.execute(denied, &token).unwrap_err(),
+        Rejection::Authorization(AuthorizationError::ProgramNotAllowed)
+    );
+}
+
+#[test]
+fn cpu_rate_hard_cap_configures_and_runs_bounded_workload() {
+    let workspace = Workspace::new();
+    let limits = JobLimits::new(4, 256 * 1024 * 1024)
+        .unwrap()
+        .with_cpu_rate_percent(25)
+        .unwrap();
+    let configured = backend(&workspace).with_job_limits(limits);
+    assert_eq!(configured.job_limits().cpu_rate_percent(), Some(25));
+    let receipt = Runtime::new(configured, policy())
+        .execute(
+            request(&["cpu-burn"], 10_000, 256),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+    assert!(receipt.outcome().exited_zero(), "{receipt:?}");
+    let out = String::from_utf8_lossy(captured(&receipt).stdout());
+    assert!(out.trim().parse::<u64>().is_ok());
+}
+
+#[test]
+fn cancelling_one_job_does_not_interrupt_an_independent_job() {
+    let first = Workspace::new();
+    let second = Workspace::new();
+    let first_ready = first.0.join("child-ready");
+    let second_ready = second.0.join("child-ready");
+    let second_release = second.0.join("release");
+    let token = CancellationToken::default();
+    let cancel = token.clone();
+    thread::scope(|scope| {
+        let first_worker = scope.spawn(|| {
+            Runtime::new(backend(&first), policy())
+                .execute(
+                    request(&["ready-sleep", first_ready.to_str().unwrap()], 12_000, 64),
+                    &token,
+                )
+                .unwrap()
+        });
+        let second_worker = scope.spawn(|| {
+            Runtime::new(backend(&second), policy())
+                .execute(
+                    request(&["gate-exit"], 12_000, 64),
+                    &CancellationToken::default(),
+                )
+                .unwrap()
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        while !first_ready.is_file() || !second_ready.is_file() {
+            assert!(Instant::now() < until, "both jobs must be running");
+            thread::sleep(Duration::from_millis(5));
+        }
+        cancel.cancel();
+        let first_result = first_worker.join().unwrap();
+        assert_eq!(
+            first_result.outcome(),
+            Outcome::Terminated(Termination::Cancelled)
+        );
+        assert!(
+            !second_worker.is_finished(),
+            "unrelated job was interrupted"
+        );
+        fs::write(second_release, b"release").unwrap();
+        let second_result = second_worker.join().unwrap();
+        assert!(second_result.outcome().exited_zero(), "{second_result:?}");
+        assert_eq!(captured(&second_result).stdout(), b"independent\n");
+        assert!(captured(&second_result).is_lossless());
+    });
 }

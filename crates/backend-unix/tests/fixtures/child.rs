@@ -26,6 +26,12 @@ fn main() -> std::io::Result<()> {
             io::stderr().flush()?;
             process::exit(7);
         }
+        Some("env-tag") => {
+            let value = env::var("AER_FIXTURE_VALUE").unwrap();
+            let marker = fs::read_to_string("cwd-marker")?;
+            println!("{value}:{marker}");
+            Ok(())
+        }
         Some("environment") => {
             let mut byte = [0];
             assert_eq!(io::stdin().read(&mut byte)?, 0);

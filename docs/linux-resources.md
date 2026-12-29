@@ -1,9 +1,10 @@
-# Phase 2c: Linux resource-group foundation (candidate)
+# Phase 2c / 2d: Linux resource-group foundation and Unix runtime integration
 
-This crate is a resource-management primitive, not yet integrated with
-aer-runtime or the Unix backend. No request advertises stronger cleanup,
-quotas or sandboxing as a result of this candidate. Existing execution
-semantics are unchanged.
+`aer-linux-resources` provides the Linux cgroup v2 resource-group
+primitive. Phase 2d wires it optionally into `aer-backend-unix` via
+`UnixBackend::with_resource_group` on Linux. Capability declarations
+remain unchanged (`cooperative_process_group`, no sandbox or strong
+hostile-code containment claim).
 
 ## Ownership and limits
 
@@ -57,6 +58,12 @@ Real probes:
   signal, empty group after kill, and successful removal.
 - Five normal unit tests cover limit ranges, units, membership parsing,
   counter validation and refusal of root/non-cgroup paths.
+- Six end-to-end delegated runtime probes (`aer-cgroup-runtime-probe`)
+  exercise `Runtime<UnixBackend>` with `with_resource_group`: `pids.max`
+  positive/negative controls, `memory.max` positive control and SIGKILL
+  OOM enforcement, `cpu.max` execution, `setsid()` session-escaping
+  descendant cleanup via `cgroup.kill`, cgroup FD non-inheritance, and
+  spawn-failure cgroup removal with backend reuse.
 
 ## Limitations and next gate
 
@@ -65,10 +72,9 @@ change cgroup membership or resource policy; isolation from cgroup
 control files, namespaces, filesystem, network, IPC and privilege
 boundaries remains necessary. No disk or I/O quota. No automatic OOM
 reason mapping in receipts. Pre-exec migration is not atomic birth via
-clone3; trusted setup occurs before joining. Runtime integration,
-attachment-failure regressions, cleanup fault injection, independent
-quota evidence on additional hosts, and privilege separation are
-separate milestones.
+clone3; trusted setup occurs before joining. Cleanup fault injection,
+independent quota evidence on additional hosts, and privilege
+separation are separate milestones.
 
 Primary references:
 - https://docs.kernel.org/admin-guide/cgroup-v2.html

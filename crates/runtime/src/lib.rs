@@ -7,6 +7,7 @@ mod capture;
 pub use capture::{CaptureBuffer, CapturedOutput, InvalidCaptureLimit, Stream};
 
 use std::{
+    fmt,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -50,6 +51,10 @@ impl ExecutionControl<'_> {
 
     pub fn deadline_elapsed(&self) -> bool {
         Instant::now() >= self.deadline
+    }
+
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
     }
 }
 
@@ -109,6 +114,20 @@ pub enum Uncertainty {
     ContradictoryControlReport,
 }
 
+impl fmt::Display for Uncertainty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::BackendIndeterminate => "backend reported an indeterminate outcome",
+            Self::CleanupUnconfirmed => "required process cleanup could not be confirmed",
+            Self::OutputBudgetViolated => "backend output exceeded the requested retention budget",
+            Self::ContradictoryControlReport => {
+                "backend reported cancellation or timeout without matching control evidence"
+            }
+        };
+        f.write_str(msg)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     NotStarted(NotStarted),
@@ -142,9 +161,13 @@ impl Outcome {
 #[derive(Debug)]
 pub struct Receipt {
     operation_id: u64,
+    backend_id: &'static str,
+    state: ExecutionState,
     outcome: Outcome,
     output: Output,
     elapsed: Duration,
+    cancellation_requested: bool,
+    deadline_elapsed: bool,
     limits: Limits,
     requirements: Requirements,
     capabilities: BackendCapabilities,
@@ -154,6 +177,14 @@ pub struct Receipt {
 impl Receipt {
     pub fn operation_id(&self) -> u64 {
         self.operation_id
+    }
+
+    pub fn backend_id(&self) -> &'static str {
+        self.backend_id
+    }
+
+    pub fn state(&self) -> ExecutionState {
+        self.state
     }
 
     pub fn outcome(&self) -> Outcome {
@@ -166,6 +197,14 @@ impl Receipt {
 
     pub fn elapsed(&self) -> Duration {
         self.elapsed
+    }
+
+    pub fn cancellation_requested(&self) -> bool {
+        self.cancellation_requested
+    }
+
+    pub fn deadline_elapsed(&self) -> bool {
+        self.deadline_elapsed
     }
 
     pub fn limits(&self) -> Limits {
@@ -193,6 +232,28 @@ pub enum Rejection {
     OperationIdExhausted,
 }
 
+impl fmt::Display for Rejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRequest(err) => write!(f, "invalid request: {err}"),
+            Self::Admission(err) => write!(f, "admission rejected: {err}"),
+            Self::Authorization(err) => write!(f, "authorization rejected: {err}"),
+            Self::OperationIdExhausted => f.write_str("runtime operation ID sequence exhausted"),
+        }
+    }
+}
+
+impl std::error::Error for Rejection {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidRequest(err) => Some(err),
+            Self::Admission(err) => Some(err),
+            Self::Authorization(err) => Some(err),
+            Self::OperationIdExhausted => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthorizationError {
     ProgramNotAllowed,
@@ -200,12 +261,30 @@ pub enum AuthorizationError {
     BackendUnavailable,
 }
 
+impl fmt::Display for AuthorizationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::ProgramNotAllowed => "program alias is not authorized by operator configuration",
+            Self::ArgumentsUnsupported => "arguments exceed backend platform constraints",
+            Self::BackendUnavailable => "backend instance is unavailable or quarantined",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for AuthorizationError {}
+
 /// Implementations are trusted code, not untrusted plugins. A declaration
 /// does not prove that a capability is enforced. A native supervisor must
 /// enforce deadlines, cancellation, memory bounds and cleanup itself. It
 /// must additionally authorize executable identity, cwd and environment
 /// before launch. This synchronous layer cannot preempt a blocked backend.
 pub trait Backend {
+    /// Static diagnostic identifier for this backend implementation.
+    fn identity(&self) -> &'static str {
+        "unspecified"
+    }
+
     fn capabilities(&self) -> BackendCapabilities;
 
     /// Authorize the validated request against operator-controlled configuration.
@@ -235,6 +314,14 @@ impl<B: Backend> Runtime<B> {
         }
     }
 
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn policy(&self) -> OperatorPolicy {
+        self.policy
+    }
+
     pub fn execute(
         &mut self,
         request: Request,
@@ -252,10 +339,14 @@ impl<B: Backend> Runtime<B> {
             .next_id
             .checked_add(1)
             .ok_or(Rejection::OperationIdExhausted)?;
+        let backend_id = self.backend.identity();
         let limits = request.limits();
         let started = Instant::now();
+        let deadline = started
+            .checked_add(Duration::from_millis(limits.timeout_ms))
+            .unwrap_or(started);
         let control = ExecutionControl {
-            deadline: started + Duration::from_millis(limits.timeout_ms),
+            deadline,
             cancellation,
         };
 
@@ -268,22 +359,45 @@ impl<B: Backend> Runtime<B> {
         };
 
         let returned = Instant::now();
+        let cancellation_requested = control.is_cancelled();
+        let deadline_elapsed = returned >= control.deadline();
         let (outcome, output) = normalize(
             report,
             limits.output_bytes,
-            control.is_cancelled(),
-            returned >= control.deadline(),
+            cancellation_requested,
+            deadline_elapsed,
         );
+        let state = advance_lifecycle(outcome);
         Ok(Receipt {
             operation_id,
+            backend_id,
+            state,
             outcome,
             output,
             elapsed: returned.saturating_duration_since(started),
+            cancellation_requested,
+            deadline_elapsed,
             limits,
             requirements: request.requirements(),
             capabilities,
             operator_policy: self.policy,
         })
+    }
+}
+
+/// Drive the protocol's explicit state machine to guarantee every emitted
+/// receipt reaches a legal terminal state from Accepted.
+fn advance_lifecycle(outcome: Outcome) -> ExecutionState {
+    let accepted = ExecutionState::Accepted;
+    let target = outcome.state();
+    match outcome {
+        Outcome::NotStarted(_) | Outcome::Indeterminate(_) => accepted
+            .transition(target)
+            .unwrap_or(ExecutionState::Indeterminate),
+        Outcome::Terminated(_) => accepted
+            .transition(ExecutionState::Running)
+            .and_then(|running| running.transition(target))
+            .unwrap_or(ExecutionState::Indeterminate),
     }
 }
 
@@ -346,6 +460,10 @@ mod tests {
     }
 
     impl Backend for Scripted {
+        fn identity(&self) -> &'static str {
+            "scripted-test-backend"
+        }
+
         fn capabilities(&self) -> BackendCapabilities {
             self.capabilities
         }
@@ -502,8 +620,12 @@ mod tests {
             .execute(request(), &CancellationToken::default())
             .unwrap();
         assert_eq!(receipt.operation_id(), 1);
+        assert_eq!(receipt.backend_id(), "scripted-test-backend");
+        assert_eq!(receipt.state(), ExecutionState::Exited);
         assert_eq!(receipt.outcome().state(), ExecutionState::Exited);
         assert!(receipt.outcome().exited_zero());
+        assert!(!receipt.cancellation_requested());
+        assert!(!receipt.deadline_elapsed());
         assert_eq!(receipt.limits(), request().limits);
         assert_eq!(receipt.requirements(), request().requirements);
         assert_eq!(receipt.capabilities(), capabilities());
@@ -630,5 +752,72 @@ mod tests {
             Rejection::OperationIdExhausted
         );
         assert_eq!(runtime.backend.calls, 2);
+    }
+
+    #[test]
+    fn contradictory_terminated_control_claims_become_indeterminate() {
+        let (outcome, _) = normalize(
+            BackendReport::Terminated {
+                termination: Termination::Cancelled,
+                cleanup: Cleanup::Confirmed,
+                output: Output::Unavailable,
+            },
+            8,
+            false,
+            false,
+        );
+        assert_eq!(
+            outcome,
+            Outcome::Indeterminate(Uncertainty::ContradictoryControlReport)
+        );
+        let (outcome, _) = normalize(
+            BackendReport::Terminated {
+                termination: Termination::TimedOut,
+                cleanup: Cleanup::Confirmed,
+                output: Output::Unavailable,
+            },
+            8,
+            false,
+            false,
+        );
+        assert_eq!(
+            outcome,
+            Outcome::Indeterminate(Uncertainty::ContradictoryControlReport)
+        );
+    }
+
+    #[test]
+    fn excessive_output_is_discarded_even_when_indeterminate_or_unconfirmed() {
+        for report in [
+            BackendReport::Indeterminate {
+                output: captured(b"123456789"),
+            },
+            exited(0, Cleanup::Unconfirmed, captured(b"123456789")),
+        ] {
+            let (outcome, output) = normalize(report, 8, false, false);
+            assert_eq!(
+                outcome,
+                Outcome::Indeterminate(Uncertainty::OutputBudgetViolated)
+            );
+            assert!(matches!(output, Output::Unavailable));
+        }
+    }
+
+    #[test]
+    fn signal_and_other_exit_reasons_are_not_exited_zero_and_reach_exited_state() {
+        for reason in [ExitReason::Signal(9), ExitReason::Other] {
+            let outcome = Outcome::Terminated(Termination::Exited(reason));
+            assert!(!outcome.exited_zero());
+            assert_eq!(advance_lifecycle(outcome), ExecutionState::Exited);
+            assert!(advance_lifecycle(outcome).is_terminal());
+        }
+    }
+
+    #[test]
+    fn error_types_format_and_preserve_error_sources() {
+        let rejection = Rejection::Authorization(AuthorizationError::BackendUnavailable);
+        assert!(rejection.to_string().contains("quarantined"));
+        assert!(std::error::Error::source(&rejection).is_some());
+        assert!(std::error::Error::source(&Rejection::OperationIdExhausted).is_none());
     }
 }

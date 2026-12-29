@@ -68,6 +68,30 @@ OOM kill evidence, CPU throttling, populated/empty transition and
 owned group removal. No mock or skipped test substitutes for this
 step. See docs/linux-resources.md.
 
+## Phase 2d candidate
+
+- Protocol and runtime suites verify `Display`/`Error` formatting and
+  error sources, `ExecutionState::transition` enforcement on every
+  receipt, `backend_id` and control flags, contradictory terminated
+  control claims, excessive output discard on indeterminate/unconfirmed
+  reports, and exact loss-aware byte accounting (`stdout_total_bytes`,
+  `stderr_total_bytes`, `discarded_bytes`).
+- Windows native tests verify Job Object `DIE_ON_UNHANDLED_EXCEPTION`,
+  `JobObjectBasicUIRestrictions`, CPU hard-cap setup/readback and
+  execution, multi-program allowlists, concurrent independent job
+  cancellation, snapshot validation refusal, and 68-attempt handle-leak
+  regression (32 successes, 32 spawn failures, 4 live timeouts).
+- Unix native tests verify multi-program allowlists, `poll()`-driven
+  pipe draining, `EINTR`-safe `waitid`, invalid Linux cgroup parent
+  refusal, and injected pre-exec cgroup attachment failure (`EACCES`).
+- `scripts/verify-linux-cgroups.sh` runs both `aer-cgroup-probe` (4
+  primitive probes) and `aer-cgroup-runtime-probe` (6 end-to-end
+  `Runtime<UnixBackend>` delegated cgroup probes: `pids.max`,
+  `memory.max` OOM `SIGKILL`, `cpu.max`, `setsid()` session-escaping
+  descendant killed by `cgroup.kill`, cgroup FD non-inheritance, and
+  spawn-failure cgroup removal + backend reuse) as an ordinary non-root
+  user on Ubuntu CI.
+
 ## Acceptance discipline
 
 - Reproduce failure, add a regression test, fix the root cause, then rerun relevant tests.
