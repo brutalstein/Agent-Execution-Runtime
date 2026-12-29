@@ -18,8 +18,28 @@ Report suspected vulnerabilities privately to the repository maintainer, prefera
 
 ## Unix descriptor inheritance
 
-The current trusted-local Unix backend relies on the embedding host to
-mark unrelated descriptors close-on-exec. The parent FD inventory tests
-do not verify isolation of inherited child handles. Do not expose this
-backend to untrusted callers or claim a secure descriptor boundary until
-native enforcement and negative tests establish it.
+The Linux Phase 2a candidate marks ambient descriptors above stderr
+close-on-exec in the forked child and refuses launch on boundary failure.
+It requires Linux 5.11+ and permission to use close_range. The parent
+descriptor inventory regression alone is not evidence of inheritance
+restriction; separate native positive/negative tests are required.
+The Darwin Phase 2b candidate replaces the previous ambient inheritance
+path with posix_spawn CLOEXEC_DEFAULT, explicit stream actions and
+session creation. Native negative tests are mandatory before claiming
+the candidate verified. Linux trusted hosts must not create new
+inheritable descriptors in asynchronous child-side handlers after
+the boundary. All hosts must maintain exclusive child wait ownership,
+trusted executables and directories, and safe descriptor ownership.
+Neither boundary provides filesystem, network, Mach-port/IPC or
+credential isolation. Do not expose trusted-local execution to
+untrusted callers.
+
+## Linux resource groups
+
+The Phase 2c candidate manages fresh cgroup v2 leaves in an explicit
+trusted delegated subtree. It is not connected to the runtime yet.
+Kernel resource limits do not confine malicious same-UID workloads
+with access to cgroup control files. Do not expose the primitive as an
+agent-selected path or attachment operation. Never use the system root
+cgroup or attach an arbitrary PID. Treat incomplete cleanup as an
+operator-visible failure. See docs/linux-resources.md.

@@ -80,7 +80,11 @@ jobs:
         run: cargo test -p aer-backend-windows --all-features --locked --test supervisor --test handle_leaks
       - name: Native Unix supervisor
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' && runner.os != 'Windows' }}
-        run: cargo test -p aer-backend-unix --all-features --locked --test supervisor --test fd_leaks
+        run: cargo test -p aer-backend-unix --all-features --locked --test supervisor --test fd_leaks --test fd_inheritance
+      - name: Linux delegated cgroup v2 kernel probes
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' && runner.os == 'Linux' }}
+        shell: bash
+        run: bash scripts/verify-linux-cgroups.sh
       - name: Release build
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: cargo build --workspace --release --locked

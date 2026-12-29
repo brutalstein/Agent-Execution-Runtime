@@ -62,6 +62,31 @@ fn main() -> std::io::Result<()> {
             println!("independent");
             Ok(())
         }
+        Some("fd-probe") => {
+            for arg in args {
+                let fd: libc::c_int = arg.parse().unwrap();
+                assert!(fd >= 3);
+                // SAFETY: F_GETFD queries a number without changing or
+                // taking ownership of a file descriptor.
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+                if flags == -1 {
+                    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
+                    println!("closed");
+                } else {
+                    println!("open");
+                }
+            }
+            Ok(())
+        }
+        Some("session") => {
+            // SAFETY: read-only queries about this fixture's own process.
+            let (pid, sid, group) = unsafe { (libc::getpid(), libc::getsid(0), libc::getpgrp()) };
+            assert!(pid > 1);
+            assert_eq!(sid, pid);
+            assert_eq!(group, pid);
+            println!("own-session");
+            Ok(())
+        }
         Some("signal") => {
             // SAFETY: signal only this test fixture, never another process.
             unsafe { libc::raise(libc::SIGTERM) };

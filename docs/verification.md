@@ -42,6 +42,32 @@ descriptor test has a positive control and covers 68 post-warmup
 execution attempts; it does not prove child descriptor inheritance
 is restricted. The Unix trust boundary documents this explicitly.
 
+## Phase 2a candidate
+
+Linux native tests exercise a plain-launch positive control and eight
+AER launches with inheritable synthetic file and socket descriptors.
+A private boundary-error injection checks that exec is refused while
+the actual OS errno is preserved. No equivalent Darwin claim yet.
+Run the full matrix and inspect the native Linux test logs.
+
+## Phase 2b candidate
+
+macOS and Linux run the same native descriptor inheritance positive
+and negative controls, plus session/group identity and removed cwd
+failure/reuse tests. The Darwin launch uses a separate native wrapper
+but shares cleanup, cancellation and output accounting. Require the
+exact full CI matrix, including FD inventory and old Darwin regression
+tests. No Mac x64 or earlier macOS release claim without native tests.
+
+## Phase 2c candidate
+
+The normal workspace suite covers pure validation; the mandatory
+Linux-only delegated kernel step runs a separate bounded executable
+under the ordinary runner user. It must verify actual fork denial,
+OOM kill evidence, CPU throttling, populated/empty transition and
+owned group removal. No mock or skipped test substitutes for this
+step. See docs/linux-resources.md.
+
 ## Acceptance discipline
 
 - Reproduce failure, add a regression test, fix the root cause, then rerun relevant tests.
@@ -50,3 +76,7 @@ is restricted. The Unix trust boundary documents this explicitly.
 - Use paired repeated benchmark runs with accuracy gates, warm/cold separation and recorded raw data. Do not claim total API savings from output byte reduction alone.
 - Require evidence for each declared backend capability. A missing result is unknown, not pass.
 - Update pinned toolchain/dependencies through reviewed changes. An initial lockfile must be checked with cargo --locked.
+
+## CI regressions from run 52457037511
+
+The Linux delegated service needs --expand-environment=no so systemd does not rewrite the Bash command's dollar expressions (notably the shell PID). Keep the actual kernel probes mandatory. On Windows, retain and wait on the verified member snapshot before reporting cleanup; the independent zero-wait test remains strict and repeats both paths. See docs/windows-supervisor.md. Do not treat a successful retry alone as a fix for a race.

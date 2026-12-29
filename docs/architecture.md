@@ -43,3 +43,31 @@ Use a dedicated target-gated Windows backend crate and pinned windows-sys bindin
 ## ADR-0009: Do not equate Unix process groups with OS-managed containment
 
 A separate cooperative_process_group capability and explicit operator grant are required, only for TrustedLocal. Retain wait ownership until group signaling is complete, then reap and observe group absence. A failed confirmation quarantines the backend. The Linux/macOS candidate uses direct execve, nonblocking pipes and narrowly scoped libc FFI rather than a custom shell. No security or resource-isolation claim. See docs/unix-supervisor.md.
+
+## ADR-0010: Fail-closed Linux descriptor inheritance
+
+Use the kernel's complete descriptor range rather than enumerating a
+racy parent descriptor list or relying on resource limits that can be
+lowered below already-open descriptors. Mark CLOEXEC in the forked
+child, preserving the internal spawn-error channel. Require Linux
+5.11+; refuse launch when unsupported. Darwin requires a separate
+native launch design, not an unverified portability fallback.
+
+## ADR-0011: Darwin native spawn boundary
+
+Use a dedicated private Darwin launcher with public spawn flags,
+explicit child cwd and standard streams, RAII attributes/actions
+and direct-child waitpid ownership. Preserve the shared supervisor
+and Linux fork/exec path; do not enumerate parent descriptors or
+temporarily mutate parent cwd. No insecure fallback. Require the
+existing CI target macOS 15 and native descriptor/launch regressions.
+
+## ADR-0012: Resource management before runtime integration
+
+Use a separate Linux-only cgroup v2 primitive in an exclusively
+delegated subtree. Configure finite limits and read them back before
+issuing an attachment handle. Verify actual kernel behavior, not a
+mock cgroup filesystem. Keep the existing Unix supervisor unchanged
+until attachment/cleanup integration and its failure semantics have
+their own tests. Delegation is not a sandbox; a same-UID workload with
+cgroup write access is outside the future containment guarantee.
