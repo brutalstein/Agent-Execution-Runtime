@@ -6,6 +6,7 @@ use std::{
     io::Read,
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use aer_protocol::{BackendCapabilities, MAX_OUTPUT_BYTES, MAX_TIMEOUT_MS, ValidatedRequest};
@@ -45,6 +46,7 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 #[cfg(target_os = "linux")]
+#[derive(Clone)]
 pub(crate) struct ResourceGroupConfig {
     pub(crate) parent: PathBuf,
     pub(crate) limits: aer_linux_resources::ResourceLimits,
@@ -60,6 +62,7 @@ pub(crate) fn to_configured_limits(rg: &ResourceGroupConfig) -> ConfiguredResour
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ApprovedProgram {
     executable: CString,
     cwd: PathBuf,
@@ -121,7 +124,7 @@ fn validate_alias(alias: &str) -> Result<(), ConfigError> {
 /// environments. No PATH lookup or shell fallback. Trusted directories must
 /// remain trusted.
 pub struct UnixBackend {
-    programs: BTreeMap<String, ApprovedProgram>,
+    programs: Arc<BTreeMap<String, ApprovedProgram>>,
     #[cfg(target_os = "linux")]
     resource_group: Option<ResourceGroupConfig>,
     unavailable: bool,
@@ -135,7 +138,7 @@ impl UnixBackend {
         environment: Vec<(String, String)>,
     ) -> Result<Self, ConfigError> {
         let backend = Self {
-            programs: BTreeMap::new(),
+            programs: Arc::new(BTreeMap::new()),
             #[cfg(target_os = "linux")]
             resource_group: None,
             unavailable: false,
@@ -157,8 +160,23 @@ impl UnixBackend {
             return Err(ConfigError::DuplicateAlias);
         }
         let program = ApprovedProgram::new(executable, cwd, environment)?;
-        self.programs.insert(alias, program);
+        Arc::make_mut(&mut self.programs).insert(alias, program);
         Ok(self)
+    }
+
+    /// Clone an unquarantined backend handle sharing its validated immutable
+    /// program table in O(1) without re-running filesystem canonicalization
+    /// or native binary header reads. Fails closed if quarantined.
+    pub fn try_clone_session(&self) -> Result<Self, AuthorizationError> {
+        if self.unavailable {
+            return Err(AuthorizationError::BackendUnavailable);
+        }
+        Ok(Self {
+            programs: Arc::clone(&self.programs),
+            #[cfg(target_os = "linux")]
+            resource_group: self.resource_group.clone(),
+            unavailable: false,
+        })
     }
 
     /// Configure an exclusively delegated Linux cgroup v2 parent and finite

@@ -270,8 +270,74 @@ pub struct ResourcesConfig {
 pub struct ApprovedProgramConfig {
     pub executable: PathBuf,
     pub cwd: PathBuf,
+    /// Optional additional canonical workspace root directories authorized by
+    /// the operator. Requests may pass `--cwd <DIR>` (or MCP `cwd`) ONLY when
+    /// canonicalized `<DIR>` equals `cwd` or lies strictly within one of these
+    /// operator-approved workspace roots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_cwds: Vec<PathBuf>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+}
+
+impl ApprovedProgramConfig {
+    /// Resolve and strictly authorize an optional requested working directory
+    /// against this program's operator-approved `cwd` and `allowed_cwds` roots.
+    ///
+    /// Returns `Ok((effective_cwd, is_default_cwd))`. Rejects any non-existent
+    /// directory, symlink escape outside approved roots, or unauthorized path.
+    pub fn resolve_authorized_cwd(
+        &self,
+        requested: Option<&Path>,
+    ) -> Result<(PathBuf, bool), CliError> {
+        let Some(requested) = requested else {
+            return Ok((self.cwd.clone(), true));
+        };
+        if requested.as_os_str().is_empty() {
+            return Err(CliError::usage("`--cwd` path must not be empty"));
+        }
+        let canon_req = fs::canonicalize(requested).map_err(|err| {
+            CliError::new(
+                ErrorCategory::AuthorizationRejected,
+                format!(
+                    "requested working directory {} is not accessible: {err}",
+                    requested.display()
+                ),
+            )
+            .with_hint("Provide an existing directory within an operator-approved workspace.")
+        })?;
+        if !canon_req.is_dir() {
+            return Err(CliError::new(
+                ErrorCategory::AuthorizationRejected,
+                format!(
+                    "requested working directory {} is not a directory",
+                    requested.display()
+                ),
+            ));
+        }
+        if let Ok(canon_default) = fs::canonicalize(&self.cwd)
+            && canon_req == canon_default
+        {
+            return Ok((canon_default, true));
+        }
+        for root in &self.allowed_cwds {
+            if let Ok(canon_root) = fs::canonicalize(root)
+                && canon_req.starts_with(&canon_root)
+            {
+                return Ok((canon_req, false));
+            }
+        }
+        Err(CliError::new(
+            ErrorCategory::AuthorizationRejected,
+            format!(
+                "working directory {} is outside operator-approved scopes for this program",
+                requested.display()
+            ),
+        )
+        .with_hint(
+            "Approve the workspace root explicitly with `aer approve <alias> --replace ... --allow-cwd <workspace>`.",
+        ))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,6 +479,14 @@ impl OperatorConfig {
                     ErrorCategory::ConfigInvalid,
                     format!("program `{alias}` cwd must be an absolute path"),
                 ));
+            }
+            for root in &program.allowed_cwds {
+                if !root.is_absolute() {
+                    return Err(CliError::new(
+                        ErrorCategory::ConfigInvalid,
+                        format!("program `{alias}` allowed_cwds entries must be absolute paths"),
+                    ));
+                }
             }
             validate_env_map(&program.env)?;
         }
@@ -593,6 +667,21 @@ pub fn approve_program(
     env: BTreeMap<String, String>,
     replace: bool,
 ) -> Result<ApprovedProgramConfig, CliError> {
+    approve_program_with_workspaces(path, alias, executable, cwd, Vec::new(), env, replace)
+}
+
+/// Canonicalize and validate an executable + default cwd + optional additional
+/// authorized workspace roots (`allowed_cwds`) + explicit environment, verify
+/// against the native backend constructor, and persist atomically.
+pub fn approve_program_with_workspaces(
+    path: &Path,
+    alias: String,
+    executable: PathBuf,
+    cwd: PathBuf,
+    allowed_cwds: Vec<PathBuf>,
+    env: BTreeMap<String, String>,
+    replace: bool,
+) -> Result<ApprovedProgramConfig, CliError> {
     validate_alias(&alias)?;
     validate_env_map(&env)?;
     let mut config = OperatorConfig::load(path)?;
@@ -626,6 +715,31 @@ pub fn approve_program(
         )
         .with_hint("Provide the path to an existing working directory.")
     })?;
+    let mut canonical_allowed = Vec::with_capacity(allowed_cwds.len());
+    for root in allowed_cwds {
+        let canon = fs::canonicalize(&root).map_err(|err| {
+            CliError::new(
+                ErrorCategory::BackendConfigInvalid,
+                format!(
+                    "allowed workspace directory {} is not accessible: {err}",
+                    root.display()
+                ),
+            )
+            .with_hint("Provide existing directory paths for `--allow-cwd`.")
+        })?;
+        if !canon.is_dir() {
+            return Err(CliError::new(
+                ErrorCategory::BackendConfigInvalid,
+                format!(
+                    "allowed workspace path {} is not a directory",
+                    root.display()
+                ),
+            ));
+        }
+        if !canonical_allowed.contains(&canon) {
+            canonical_allowed.push(canon);
+        }
+    }
 
     // Validate directly against the real native backend constructor so invalid
     // executables (e.g. non-.exe on Windows or non-ELF/Mach-O scripts on Unix),
@@ -633,6 +747,7 @@ pub fn approve_program(
     let entry = ApprovedProgramConfig {
         executable: canonical_exe,
         cwd: canonical_cwd,
+        allowed_cwds: canonical_allowed,
         env,
     };
     crate::engine::validate_program_with_native_backend(&alias, &entry)?;

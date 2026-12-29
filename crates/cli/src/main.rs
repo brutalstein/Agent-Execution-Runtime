@@ -24,12 +24,27 @@ fn main() -> ExitCode {
     };
 
     let token = CancellationToken::default();
-    let handler_token = token.clone();
-    // Safe cross-platform Ctrl+C wiring (SetConsoleCtrlHandler on Windows,
-    // sigaction on Unix). Non-fatal if a parent already installed a handler.
-    let _ = ctrlc::set_handler(move || {
-        handler_token.cancel();
-    });
+    if needs_ctrlc_handler(&args) {
+        let handler_token = token.clone();
+        // Safe cross-platform Ctrl+C wiring (SetConsoleCtrlHandler on Windows,
+        // sigaction on Unix). Installed only for execution/server subcommands
+        // to avoid OS signal-handler setup overhead on fast read-only commands.
+        let _ = ctrlc::set_handler(move || {
+            handler_token.cancel();
+        });
+    }
 
     ExitCode::from(dispatch(&args, &token))
+}
+
+fn needs_ctrlc_handler(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" | "--format" => i += 2,
+            "-h" | "--help" | "-V" | "--version" => return false,
+            sub => return matches!(sub, "run" | "mcp"),
+        }
+    }
+    false
 }

@@ -727,39 +727,52 @@ pub fn config_source_str(source: ConfigSource) -> &'static str {
 }
 
 pub fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
-    let json = serde_json::to_string_pretty(value).map_err(|err| {
+    let stdout = io::stdout();
+    let mut writer = io::BufWriter::with_capacity(8 * 1024, stdout.lock());
+    serde_json::to_writer_pretty(&mut writer, value).map_err(|err| {
         CliError::new(
             ErrorCategory::IoError,
             format!("failed to serialize JSON output: {err}"),
         )
     })?;
-    println!("{json}");
-    Ok(())
+    writer
+        .write_all(b"\n")
+        .and_then(|()| writer.flush())
+        .map_err(|err| {
+            CliError::new(
+                ErrorCategory::IoError,
+                format!("failed to write JSON output: {err}"),
+            )
+        })
 }
 
 /// Standard RFC 4648 base64 encoder with padding for lossless binary output in JSON.
 pub fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    for chunk in chunks {
+        let triple = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize]);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize]);
+        out.push(TABLE[((triple >> 6) & 0x3f) as usize]);
+        out.push(TABLE[(triple & 0x3f) as usize]);
     }
-    out
+    if rem.len() == 1 {
+        let triple = (rem[0] as u32) << 16;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize]);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize]);
+        out.push(b'=');
+        out.push(b'=');
+    } else if rem.len() == 2 {
+        let triple = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize]);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize]);
+        out.push(TABLE[((triple >> 6) & 0x3f) as usize]);
+        out.push(b'=');
+    }
+    // All pushed bytes are strictly ASCII from `TABLE` or `b'='`.
+    String::from_utf8(out).expect("base64 output is valid ASCII")
 }
 
 #[cfg(test)]

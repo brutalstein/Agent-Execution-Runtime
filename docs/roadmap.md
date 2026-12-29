@@ -89,7 +89,7 @@ Verified on `main` (`25949c6`) across `ubuntu-24.04` (88 Cargo tests +
 delegated Linux cgroup v2 probes), `macos-15` (81 tests),
 `windows-2025` (89 tests), and `windows-11-arm` (89 tests).
 
-## Phase 3a: production-quality execution CLI & integration foundation (local candidate)
+## Phase 3a: production-quality execution CLI & integration foundation (verified on PR #12)
 
 - Installable `aer` CLI (`cargo install --path crates/cli --locked`)
   and reusable `aer_cli` library backed exclusively by `aer-protocol`,
@@ -105,12 +105,37 @@ delegated Linux cgroup v2 probes), `macos-15` (81 tests),
   Phase 2e kernel-probe gap).
 - Reproducible baseline overhead benchmark (`baseline_bench` example)
   comparing direct native execution against `aer run` (text and JSON).
-- Gate: local Windows x64 verification (fmt, clippy, workspace tests,
-  CLI end-to-end suite, release install & quick-start smoke test,
-  baseline benchmark). Linux, macOS, and Windows ARM64 native execution
-  and real Linux delegated cgroup probes remain unverified until the
-  four-platform CI gate passes. Next: Phase 3b AI-client integrations
-  (`aer integrate ...`) and official MCP server adapter.
+- Verified across the four-platform CI matrix (`ubuntu-24.04`,
+  `macos-15`, `windows-2025`, `windows-11-arm`) on commit `2f30d65`.
+
+## Phase 3b: high-performance execution engine & AI-agent integrations (local candidate)
+
+- **Native & cold-path optimization**: Windows `DETACHED_PROCESS`
+  (eliminating per-child `conhost.exe` creation), event-driven
+  `WaitForSingleObject` supervision & cleanup waiting, 64 KiB pipe buffers,
+  zero-allocation Windows `authorize()` check, `Arc`-shared immutable
+  program tables with `try_clone_session()`, and `[profile.release]` thin
+  LTO (< 1 MiB release binary, > 55% total cold-path overhead reduction and
+  < 1 ms warm in-process overhead over raw `std::process::Command`).
+- **Warm execution sessions (`WarmSession`)**: Automatic config/executable
+  invalidation, operator-approved workspace `allowed_cwds` scoping,
+  bounded concurrency with backpressure, per-session quarantine isolation,
+  and fresh OS Job Object / cgroup v2 leaf per execution.
+- **Production stdio MCP server (`aer mcp`)**: Supports MCP `2025-11-25`,
+  `2025-06-18`, `2025-03-26`, and `2024-11-05` with 2 MiB frame bounds,
+  duplicate request-ID rejection, real-time `notifications/cancelled`, and
+  4 compact tools (`aer_capabilities`, `aer_execute`, `aer_execute_batch`,
+  `aer_diagnostics`).
+- **One-command AI-client integrations & dev onboarding**: Safe,
+  transactional `aer integrate` / `aer unintegrate` / `aer integrations
+  status|doctor` for Claude Code (MCP + optional conservative Bash
+  `PreToolUse` hook), OpenAI Codex (comment-preserving TOML), Cursor, and
+  OpenCode (`opencode.json` v2 `mcp.servers` schema), plus read-only
+  `aer discover` and explicit `aer profile apply --yes`.
+- **Gate**: Local Windows x64 verification (fmt, clippy, workspace tests,
+  Phase 3b integration suite, comparative benchmark suite, release install
+  & real client detection). Linux, macOS, and Windows ARM64 native execution
+  remain unverified until the four-platform CI gate passes.
 
 ## Phase 2: verified isolation and portability
 

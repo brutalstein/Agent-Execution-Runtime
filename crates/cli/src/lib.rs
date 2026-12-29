@@ -9,7 +9,14 @@ pub mod config;
 pub mod diagnostics;
 pub mod engine;
 pub mod error;
+pub mod integrations;
+pub mod mcp;
 pub mod output;
+pub mod profile;
+pub mod routing;
+pub mod session;
+
+use std::io::Read;
 
 use aer_protocol::{CONTRACT_REVISION, Limits, Request, Requirements};
 use aer_runtime::CancellationToken;
@@ -17,14 +24,23 @@ use serde::Serialize;
 
 use crate::{
     args::{Command, help_text, parse_args},
-    config::{OperatorConfig, approve_program, init_config, remove_program, resolve_config_path},
+    config::{
+        OperatorConfig, approve_program_with_workspaces, init_config, remove_program,
+        resolve_config_path,
+    },
     diagnostics::run_doctor,
-    engine::{execute_request, plan_request},
+    engine::{execute_request_with_cwd, plan_request_with_cwd},
     error::{CliError, ErrorCategory},
+    integrations::{
+        IntegrationOptions, inspect_integrations, integrate_client, unintegrate_client,
+    },
+    mcp::{default_mcp_concurrency, serve_stdio},
     output::{
         CLI_SCHEMA_VERSION, OutputFormat, config_source_str, emit_run_receipt, print_config_show,
         print_doctor, print_error, print_json, print_plan, print_programs_list,
     },
+    profile::{apply_dev_profile, discover_dev_tools},
+    routing::{classify_shell_command, handle_claude_pretool_hook},
 };
 
 #[derive(Serialize)]
@@ -178,12 +194,20 @@ fn execute_command(
             alias,
             executable,
             cwd,
+            allowed_cwds,
             env,
             replace,
         } => {
             let resolved = resolve_config_path(parsed.config.as_deref())?;
-            let entry =
-                approve_program(&resolved.path, alias.clone(), executable, cwd, env, replace)?;
+            let entry = approve_program_with_workspaces(
+                &resolved.path,
+                alias.clone(),
+                executable,
+                cwd,
+                allowed_cwds,
+                env,
+                replace,
+            )?;
             match format {
                 OutputFormat::Json => print_json(&JsonSimpleOk {
                     schema_version: CLI_SCHEMA_VERSION,
@@ -197,6 +221,17 @@ fn execute_command(
                         entry.executable.display(),
                         entry.cwd.display()
                     );
+                    if !entry.allowed_cwds.is_empty() {
+                        println!(
+                            "  allowed_cwds: {}",
+                            entry
+                                .allowed_cwds
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                    }
                     #[cfg(windows)]
                     if !entry
                         .env
@@ -246,6 +281,7 @@ fn execute_command(
         Command::Plan {
             program,
             args,
+            cwd,
             timeout_ms,
             output_bytes,
             isolation,
@@ -281,12 +317,13 @@ fn execute_command(
                     output_bytes: output_bytes.unwrap_or(base_lim.output_bytes),
                 },
             };
-            let status = plan_request(request, loaded.as_ref())?;
+            let status = plan_request_with_cwd(request, loaded.as_ref(), cwd.as_deref())?;
             print_plan(&status, format)
         }
         Command::Run {
             program,
             args,
+            cwd,
             timeout_ms,
             output_bytes,
             isolation,
@@ -308,8 +345,307 @@ fn execute_command(
                     output_bytes: output_bytes.unwrap_or(base_lim.output_bytes),
                 },
             };
-            let receipt = execute_request(&cfg, request, cancellation)?;
+            let receipt = execute_request_with_cwd(&cfg, request, cwd.as_deref(), cancellation)?;
             emit_run_receipt(&receipt, format)
+        }
+        Command::Mcp { max_concurrency } => {
+            serve_stdio(
+                parsed.config.as_deref(),
+                max_concurrency.unwrap_or_else(default_mcp_concurrency),
+                cancellation,
+            )?;
+            Ok(0)
+        }
+        Command::Integrate {
+            targets,
+            scope,
+            dry_run,
+            force,
+            with_hook,
+            home,
+            project,
+        } => {
+            let opts = IntegrationOptions {
+                scope,
+                dry_run,
+                force,
+                with_hook,
+                home_override: home,
+                project_dir: project,
+                aer_exe_override: None,
+                aer_config_override: parsed.config,
+            };
+            let mut results = Vec::with_capacity(targets.len());
+            for client in targets {
+                results.push(integrate_client(client, &opts)?);
+            }
+            match format {
+                OutputFormat::Json => print_json(&serde_json::json!({
+                    "schema_version": CLI_SCHEMA_VERSION,
+                    "ok": true,
+                    "results": results,
+                }))?,
+                OutputFormat::Text => {
+                    for res in &results {
+                        println!(
+                            "[{}] {} ({:?}): {}",
+                            res.client.as_str(),
+                            res.mode,
+                            res.status,
+                            res.detail
+                        );
+                        if let Some(bak) = &res.backup_path {
+                            println!("  backup: {bak}");
+                        }
+                    }
+                }
+            }
+            Ok(0)
+        }
+        Command::Unintegrate {
+            targets,
+            scope,
+            dry_run,
+            force,
+            home,
+            project,
+        } => {
+            let opts = IntegrationOptions {
+                scope,
+                dry_run,
+                force,
+                with_hook: false,
+                home_override: home,
+                project_dir: project,
+                aer_exe_override: None,
+                aer_config_override: parsed.config,
+            };
+            let mut results = Vec::with_capacity(targets.len());
+            for client in targets {
+                results.push(unintegrate_client(client, &opts)?);
+            }
+            match format {
+                OutputFormat::Json => print_json(&serde_json::json!({
+                    "schema_version": CLI_SCHEMA_VERSION,
+                    "ok": true,
+                    "results": results,
+                }))?,
+                OutputFormat::Text => {
+                    for res in &results {
+                        println!(
+                            "[{}] ({:?}): {}",
+                            res.client.as_str(),
+                            res.status,
+                            res.detail
+                        );
+                        if let Some(bak) = &res.backup_path {
+                            println!("  backup: {bak}");
+                        }
+                    }
+                }
+            }
+            Ok(0)
+        }
+        Command::IntegrationsStatus {
+            scope,
+            home,
+            project,
+        } => {
+            let opts = IntegrationOptions {
+                scope,
+                home_override: home,
+                project_dir: project,
+                ..IntegrationOptions::default()
+            };
+            print_integrations_report(&inspect_integrations(&opts, false)?, format)?;
+            Ok(0)
+        }
+        Command::IntegrationsDoctor {
+            scope,
+            home,
+            project,
+        } => {
+            let opts = IntegrationOptions {
+                scope,
+                home_override: home,
+                project_dir: project,
+                ..IntegrationOptions::default()
+            };
+            print_integrations_report(&inspect_integrations(&opts, true)?, format)?;
+            Ok(0)
+        }
+        Command::Discover { cwd, tools } => {
+            let dir = match cwd {
+                Some(d) => d,
+                None => std::env::current_dir().map_err(|err| {
+                    CliError::new(
+                        ErrorCategory::IoError,
+                        format!("failed to read current directory: {err}"),
+                    )
+                })?,
+            };
+            let discovered = discover_dev_tools(&dir, tools.as_deref());
+            match format {
+                OutputFormat::Json => print_json(&serde_json::json!({
+                    "schema_version": CLI_SCHEMA_VERSION,
+                    "ok": true,
+                    "read_only": true,
+                    "workspace": dir.display().to_string(),
+                    "discovered": discovered,
+                }))?,
+                OutputFormat::Text => {
+                    println!(
+                        "Read-only tool discovery (no config modified) for workspace {}:",
+                        dir.display()
+                    );
+                    for t in &discovered {
+                        let status = if t.native_valid {
+                            "native_valid"
+                        } else {
+                            "incompatible"
+                        };
+                        println!("  {} [{}] -> {}", t.alias, status, t.executable);
+                        if let Some(note) = &t.note {
+                            println!("    note: {note}");
+                        }
+                    }
+                    println!(
+                        "To explicitly approve discovered tools, run:\n  aer profile apply --cwd {} --yes",
+                        dir.display()
+                    );
+                }
+            }
+            Ok(0)
+        }
+        Command::ProfileApply {
+            cwd,
+            allowed_cwds,
+            tools,
+            env,
+            with_system_root,
+            replace,
+            yes,
+        } => {
+            if !yes {
+                return Err(CliError::usage(
+                    "`aer profile apply` modifies operator authorization and requires explicit `--yes` confirmation",
+                )
+                .with_hint(
+                    "Preview discovered binaries safely with `aer discover`, then re-run with `--yes`.",
+                ));
+            }
+            let resolved = resolve_config_path(parsed.config.as_deref())?;
+            let items = apply_dev_profile(
+                &resolved.path,
+                &cwd,
+                &allowed_cwds,
+                tools.as_deref(),
+                with_system_root,
+                &env,
+                replace,
+            )?;
+            match format {
+                OutputFormat::Json => print_json(&serde_json::json!({
+                    "schema_version": CLI_SCHEMA_VERSION,
+                    "ok": true,
+                    "config_path": resolved.path.display().to_string(),
+                    "results": items,
+                }))?,
+                OutputFormat::Text => {
+                    for item in &items {
+                        println!(
+                            "  {} [{}]: {} ({})",
+                            item.alias, item.status, item.executable, item.detail
+                        );
+                    }
+                }
+            }
+            Ok(0)
+        }
+        Command::HookClaudePretool => {
+            let resolved = resolve_config_path(parsed.config.as_deref())?;
+            let Ok(cfg) = OperatorConfig::load(&resolved.path) else {
+                // Fail open ONLY on unconfigured hook passthrough so the client's
+                // native Bash tool still works before AER config is initialized.
+                return Ok(0);
+            };
+            let mut input = Vec::new();
+            std::io::stdin()
+                .take(256 * 1024)
+                .read_to_end(&mut input)
+                .map_err(|err| {
+                    CliError::new(
+                        ErrorCategory::IoError,
+                        format!("failed reading hook payload from stdin: {err}"),
+                    )
+                })?;
+            let aer_exe = std::env::current_exe().map_err(|err| {
+                CliError::new(
+                    ErrorCategory::IoError,
+                    format!("failed resolving current aer executable: {err}"),
+                )
+            })?;
+            if let Some(json_out) =
+                handle_claude_pretool_hook(&input, &cfg, parsed.config.as_deref(), &aer_exe)?
+            {
+                println!("{json_out}");
+            }
+            Ok(0)
+        }
+        Command::RouteCheck { command, cwd } => {
+            let resolved = resolve_config_path(parsed.config.as_deref())?;
+            let cfg = OperatorConfig::load(&resolved.path)?;
+            let decision = classify_shell_command(&command, &cfg, cwd.as_deref());
+            match format {
+                OutputFormat::Json => print_json(&serde_json::json!({
+                    "schema_version": CLI_SCHEMA_VERSION,
+                    "ok": true,
+                    "command": command,
+                    "routing": decision,
+                }))?,
+                OutputFormat::Text => match decision {
+                    routing::RouteDecision::Eligible { alias, args } => {
+                        println!("eligible: alias={alias} args={args:?}");
+                    }
+                    routing::RouteDecision::Passthrough { reason } => {
+                        println!("passthrough: reason={reason}");
+                    }
+                },
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn print_integrations_report(
+    reports: &[integrations::ClientStatusReport],
+    format: OutputFormat,
+) -> Result<(), CliError> {
+    match format {
+        OutputFormat::Json => print_json(&serde_json::json!({
+            "schema_version": CLI_SCHEMA_VERSION,
+            "ok": true,
+            "clients": reports,
+        })),
+        OutputFormat::Text => {
+            for r in reports {
+                let ver = r.detected_version.as_deref().unwrap_or("not_probed");
+                println!(
+                    "{} [{}]: binary={} version={} mcp_registered={} hook={:?}",
+                    r.display_name,
+                    r.client.as_str(),
+                    r.binary_found,
+                    ver,
+                    r.mcp_registered,
+                    r.hook_registered
+                );
+                println!("  config: {} (exists={})", r.config_path, r.config_exists);
+                println!("  mode:   {}", r.mode_summary);
+                for note in &r.notes {
+                    println!("  note:   {note}");
+                }
+            }
+            Ok(())
         }
     }
 }

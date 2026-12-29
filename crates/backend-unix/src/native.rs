@@ -41,7 +41,7 @@ use crate::config::{ResourceGroupConfig, to_configured_limits};
 
 const POLL: Duration = Duration::from_millis(2);
 const GRACE: Duration = Duration::from_secs(2);
-const CHUNK: usize = 16 * 1024;
+const CHUNK: usize = 64 * 1024;
 
 /// Pointers refer only to heap allocations owned by immutable CStrings.
 /// Moving the vector or this struct does not move those allocations.
@@ -327,7 +327,7 @@ fn wait_for_pipes<O: AsRawFd, E: AsRawFd>(stdout: &Pipe<O>, stderr: &Pipe<E>, ma
         count += 1;
     }
     if count == 0 {
-        thread::sleep(max_wait);
+        thread::sleep(Duration::from_millis(1).min(max_wait));
         return;
     }
     let timeout_ms = max_wait.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;

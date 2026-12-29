@@ -17,6 +17,26 @@ fn main() -> io::Result<()> {
             io::stdout().write_all(b"hello from aer\n")?;
             io::stdout().flush()
         }
+        Some("echo-utf8") => {
+            let mut out = io::stdout().lock();
+            for arg in args {
+                writeln!(out, "{arg}")?;
+            }
+            out.flush()
+        }
+        Some("print-cwd") => {
+            println!("{}", env::current_dir()?.display());
+            io::stdout().flush()
+        }
+        Some("sleep-ms") => {
+            let ms: u64 = args
+                .next()
+                .unwrap_or_else(|| "50".into())
+                .parse()
+                .unwrap_or(50);
+            thread::sleep(Duration::from_millis(ms));
+            Ok(())
+        }
         Some("argv") => {
             let mut out = io::stdout().lock();
             for arg in args {

@@ -3,6 +3,8 @@
 //!
 //! No secondary process spawner or shell wrapper exists in `aer-cli`.
 
+use std::path::Path;
+
 use aer_protocol::{Request, admit};
 use aer_runtime::{Backend, CancellationToken, Receipt, Runtime};
 
@@ -94,9 +96,10 @@ pub(crate) fn validate_program_with_native_backend(
 }
 
 #[cfg(windows)]
-fn build_windows_backend(
+pub(crate) fn build_windows_backend(
     config: &OperatorConfig,
     target_alias: Option<&str>,
+    cwd_override: Option<&Path>,
 ) -> Result<aer_backend_windows::WindowsBackend, CliError> {
     use aer_backend_windows::{JobLimits, WindowsBackend};
 
@@ -127,10 +130,11 @@ fn build_windows_backend(
     }
 
     let (first_alias, first_prog) = entries.remove(0);
+    let (first_cwd, _) = first_prog.resolve_authorized_cwd(cwd_override)?;
     let mut backend = WindowsBackend::new(
         first_alias.clone(),
         first_prog.executable.clone(),
-        first_prog.cwd.clone(),
+        first_cwd,
         first_prog
             .env
             .iter()
@@ -197,9 +201,10 @@ fn build_windows_backend(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn build_unix_backend(
+pub(crate) fn build_unix_backend(
     config: &OperatorConfig,
     target_alias: Option<&str>,
+    cwd_override: Option<&Path>,
 ) -> Result<aer_backend_unix::UnixBackend, CliError> {
     use aer_backend_unix::UnixBackend;
 
@@ -230,10 +235,11 @@ fn build_unix_backend(
     }
 
     let (first_alias, first_prog) = entries.remove(0);
+    let (first_cwd, _) = first_prog.resolve_authorized_cwd(cwd_override)?;
     let mut backend = UnixBackend::new(
         first_alias.clone(),
         first_prog.executable.clone(),
-        first_prog.cwd.clone(),
+        first_cwd,
         first_prog
             .env
             .iter()
@@ -316,6 +322,15 @@ pub fn plan_request(
     request: Request,
     config: Option<&OperatorConfig>,
 ) -> Result<PlanStatus, CliError> {
+    plan_request_with_cwd(request, config, None)
+}
+
+/// Validate and dry-run admission/authorization with an optional workspace-scoped `cwd`.
+pub fn plan_request_with_cwd(
+    request: Request,
+    config: Option<&OperatorConfig>,
+    cwd: Option<&Path>,
+) -> Result<PlanStatus, CliError> {
     let validated = request.validate().map_err(CliError::from_validation)?;
     let Some(config) = config else {
         return Ok(PlanStatus::ValidatedOffline);
@@ -324,7 +339,7 @@ pub fn plan_request(
 
     #[cfg(windows)]
     {
-        let backend = match build_windows_backend(config, Some(validated.program())) {
+        let backend = match build_windows_backend(config, Some(validated.program()), cwd) {
             Ok(backend) => backend,
             Err(err) => {
                 // Still check admission against native capabilities first so
@@ -357,7 +372,7 @@ pub fn plan_request(
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let backend = match build_unix_backend(config, Some(validated.program())) {
+        let backend = match build_unix_backend(config, Some(validated.program()), cwd) {
             Ok(backend) => backend,
             Err(err) => {
                 let caps = aer_protocol::BackendCapabilities {
@@ -401,21 +416,24 @@ pub fn execute_request(
     request: Request,
     cancellation: &CancellationToken,
 ) -> Result<Receipt, CliError> {
-    // Validate structurally first so invalid requests fail cleanly before any
-    // backend lookup or filesystem access.
-    let validated = request
-        .clone()
-        .validate()
-        .map_err(CliError::from_validation)?;
+    execute_request_with_cwd(config, request, None, cancellation)
+}
+
+/// Execute a request with an optional operator-authorized workspace `cwd`.
+pub fn execute_request_with_cwd(
+    config: &OperatorConfig,
+    request: Request,
+    cwd: Option<&Path>,
+    cancellation: &CancellationToken,
+) -> Result<Receipt, CliError> {
     let policy = config.policy.to_operator_policy();
 
     #[cfg(windows)]
     {
-        // Check admission before backend construction if the alias is missing,
-        // so unsupported isolation/policy fails closed with the right category.
-        let backend = match build_windows_backend(config, Some(validated.program())) {
+        let backend = match build_windows_backend(config, Some(request.program.as_str()), cwd) {
             Ok(backend) => backend,
             Err(err) => {
+                let validated = request.validate().map_err(CliError::from_validation)?;
                 let caps = aer_protocol::BackendCapabilities {
                     direct_exec: true,
                     process_tree_cleanup: true,
@@ -436,9 +454,10 @@ pub fn execute_request(
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let backend = match build_unix_backend(config, Some(validated.program())) {
+        let backend = match build_unix_backend(config, Some(request.program.as_str()), cwd) {
             Ok(backend) => backend,
             Err(err) => {
+                let validated = request.validate().map_err(CliError::from_validation)?;
                 let caps = aer_protocol::BackendCapabilities {
                     direct_exec: true,
                     process_tree_cleanup: false,
@@ -459,7 +478,7 @@ pub fn execute_request(
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        let _ = (validated, policy, cancellation);
+        let _ = (request, cwd, policy, cancellation);
         Err(CliError::new(
             ErrorCategory::UnsupportedPlatform,
             "no native backend is available on this platform",
