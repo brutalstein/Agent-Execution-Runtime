@@ -6,9 +6,7 @@ use std::{
 };
 
 use aer_protocol::{BackendCapabilities, MAX_OUTPUT_BYTES, MAX_TIMEOUT_MS, ValidatedRequest};
-use aer_runtime::{
-    AuthorizationError, Backend, BackendReport, ExecutionControl, NotStarted,
-};
+use aer_runtime::{AuthorizationError, Backend, BackendReport, ExecutionControl, NotStarted};
 
 const MAX_WINDOWS_UNITS: usize = 32_767;
 
@@ -217,8 +215,8 @@ mod tests {
 
     #[test]
     fn environment_is_sorted_and_double_terminated() {
-        let block = environment_block(vec![("z".into(), "2".into()), ("a".into(), "1".into())])
-            .unwrap();
+        let block =
+            environment_block(vec![("z".into(), "2".into()), ("a".into(), "1".into())]).unwrap();
         assert_eq!(String::from_utf16(&block).unwrap(), "A=1\0Z=2\0\0");
         assert_eq!(environment_block(vec![]).unwrap(), [0, 0]);
     }

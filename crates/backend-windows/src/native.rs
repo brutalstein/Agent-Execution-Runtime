@@ -13,8 +13,8 @@ use std::{
 
 use aer_protocol::ValidatedRequest;
 use aer_runtime::{
-    BackendReport, CaptureBuffer, Cleanup, ExecutionControl, ExitReason, NotStarted, Output, Stream,
-    Termination,
+    BackendReport, CaptureBuffer, Cleanup, ExecutionControl, ExitReason, NotStarted, Output,
+    Stream, Termination,
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -25,8 +25,8 @@ use windows_sys::Win32::{
     Storage::FileSystem::ReadFile,
     System::{
         JobObjects::{
-            CreateJobObjectW, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
             JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
             QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
@@ -36,7 +36,7 @@ use windows_sys::Win32::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
             InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-            PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
             ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
             WaitForSingleObject,
         },

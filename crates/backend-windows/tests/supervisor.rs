@@ -9,7 +9,9 @@ use std::{
 };
 
 use aer_backend_windows::{ConfigError, WindowsBackend};
-use aer_protocol::{AdmissionError, Isolation, Limits, Network, OperatorPolicy, Request, Requirements};
+use aer_protocol::{
+    AdmissionError, Isolation, Limits, Network, OperatorPolicy, Request, Requirements,
+};
 use aer_runtime::{
     AuthorizationError, CancellationToken, ExitReason, NotStarted, Outcome, Output, Receipt,
     Rejection, Runtime, Termination,
@@ -169,8 +171,14 @@ fn cancellation_after_child_has_started() {
             &token,
         )
         .unwrap();
-    assert!(worker.join().unwrap(), "child never reached its ready marker");
-    assert_eq!(result.outcome(), Outcome::Terminated(Termination::Cancelled));
+    assert!(
+        worker.join().unwrap(),
+        "child never reached its ready marker"
+    );
+    assert_eq!(
+        result.outcome(),
+        Outcome::Terminated(Termination::Cancelled)
+    );
     assert!(captured(&result).streams_complete());
 }
 
@@ -197,13 +205,17 @@ fn unapproved_program_and_platform_limits_are_rejected() {
     let mut invalid = request(&["exit"], 1000, 64);
     invalid.program = "unapproved".into();
     assert_eq!(
-        runtime.execute(invalid, &CancellationToken::default()).unwrap_err(),
+        runtime
+            .execute(invalid, &CancellationToken::default())
+            .unwrap_err(),
         Rejection::Authorization(AuthorizationError::ProgramNotAllowed)
     );
     let mut large = request(&[], 1000, 64);
     large.args = vec!["x".repeat(8192); 5];
     assert_eq!(
-        runtime.execute(large, &CancellationToken::default()).unwrap_err(),
+        runtime
+            .execute(large, &CancellationToken::default())
+            .unwrap_err(),
         Rejection::Authorization(AuthorizationError::ArgumentsUnsupported)
     );
 }
@@ -215,13 +227,17 @@ fn native_backend_never_claims_isolation_or_network_denial() {
     let mut restricted = request(&["exit"], 1000, 64);
     restricted.requirements.isolation = Isolation::Required;
     assert_eq!(
-        runtime.execute(restricted, &CancellationToken::default()).unwrap_err(),
+        runtime
+            .execute(restricted, &CancellationToken::default())
+            .unwrap_err(),
         Rejection::Admission(AdmissionError::FilesystemIsolationUnsupported)
     );
     let mut restricted = request(&["exit"], 1000, 64);
     restricted.requirements.network = Network::Deny;
     assert_eq!(
-        runtime.execute(restricted, &CancellationToken::default()).unwrap_err(),
+        runtime
+            .execute(restricted, &CancellationToken::default())
+            .unwrap_err(),
         Rejection::Admission(AdmissionError::NetworkDenyUnsupported)
     );
 }
@@ -246,7 +262,12 @@ fn precancelled_request_does_not_launch() {
 fn relative_executable_path_is_refused() {
     let workspace = Workspace::new();
     assert!(matches!(
-        WindowsBackend::new("fixture".into(), "relative.exe".into(), workspace.0.clone(), vec![]),
+        WindowsBackend::new(
+            "fixture".into(),
+            "relative.exe".into(),
+            workspace.0.clone(),
+            vec![]
+        ),
         Err(ConfigError::InvalidExecutable)
     ));
 }
