@@ -26,7 +26,7 @@ Rejections happen before Accepted and are not process failures.
 
 ## Phase 1a runtime receipt (in-process only)
 
-Runtime validates and admits before dispatch. Each accepted request gets a monotonic runtime-local ID. It dispatches at most once, with the original literal arguments, cancellation intent and an absolute monotonic deadline. The trusted backend is responsible for actual enforcement and executable/workspace/environment authorization. There is no general backend yet. A synchronous blocked backend cannot be preempted by this layer.
+Runtime validates, admits and calls backend authorization before dispatch. Authorization rejection produces no receipt and consumes no operation ID. Each accepted request gets a monotonic runtime-local ID. It dispatches at most once, with the original literal arguments, cancellation intent and an absolute monotonic deadline. The trusted backend is responsible for actual enforcement and executable/workspace/environment authorization. The experimental Windows backend is separately scoped to trusted-local native EXEs; see docs/windows-supervisor.md. A synchronous blocked backend cannot be preempted by this layer.
 
 Backend reports distinguish known non-execution, termination with cleanup evidence, and indeterminate execution. Unconfirmed cleanup cannot produce an Exited/Cancelled/TimedOut receipt. Contradictory cancellation/deadline claims become Indeterminate. A late return alone does not prove when the process exited; the backend must arbitrate real deadline/exit races. An exited-zero result describes only exit status and reported cleanup, never task correctness.
 

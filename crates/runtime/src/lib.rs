@@ -1,5 +1,5 @@
 //! Synchronous in-process orchestration for trusted backend implementations.
-//! No production backend, shell parser, OS sandbox, durable journal, or wire
+//! This crate has no platform backend, shell parser, OS sandbox, durable journal, or wire
 //! service is provided by this milestone. Backend evidence must be verified.
 
 mod capture;
@@ -189,7 +189,14 @@ impl Receipt {
 pub enum Rejection {
     InvalidRequest(ValidationError),
     Admission(AdmissionError),
+    Authorization(AuthorizationError),
     OperationIdExhausted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorizationError {
+    ProgramNotAllowed,
+    ArgumentsUnsupported,
 }
 
 /// Implementations are trusted code, not untrusted plugins. A declaration
@@ -199,6 +206,9 @@ pub enum Rejection {
 /// before launch. This synchronous layer cannot preempt a blocked backend.
 pub trait Backend {
     fn capabilities(&self) -> BackendCapabilities;
+
+    /// Authorize the validated request against operator-controlled configuration.
+    fn authorize(&self, request: &ValidatedRequest) -> Result<(), AuthorizationError>;
 
     fn execute(
         &mut self,
@@ -232,6 +242,9 @@ impl<B: Backend> Runtime<B> {
         let request = request.validate().map_err(Rejection::InvalidRequest)?;
         let capabilities = self.backend.capabilities();
         admit(&request, capabilities, self.policy).map_err(Rejection::Admission)?;
+        self.backend
+            .authorize(&request)
+            .map_err(Rejection::Authorization)?;
 
         let operation_id = self.next_id;
         self.next_id = self
@@ -336,6 +349,14 @@ mod tests {
             self.capabilities
         }
 
+        fn authorize(&self, request: &ValidatedRequest) -> Result<(), AuthorizationError> {
+            if request.program() == "fixture" {
+                Ok(())
+            } else {
+                Err(AuthorizationError::ProgramNotAllowed)
+            }
+        }
+
         fn execute(
             &mut self,
             request: &ValidatedRequest,
@@ -409,6 +430,21 @@ mod tests {
             Rejection::InvalidRequest(ValidationError::EmptyProgram)
         );
         assert_eq!(runtime.backend.calls, 0);
+    }
+
+    #[test]
+    fn authorization_rejection_never_dispatches() {
+        let mut runtime = runtime(BackendReport::NotStarted(NotStarted::SpawnFailed));
+        let mut request = request();
+        request.program = "not-approved".into();
+        assert_eq!(
+            runtime
+                .execute(request, &CancellationToken::default())
+                .unwrap_err(),
+            Rejection::Authorization(AuthorizationError::ProgramNotAllowed)
+        );
+        assert_eq!(runtime.backend.calls, 0);
+        assert_eq!(runtime.next_id, 1);
     }
 
     #[test]

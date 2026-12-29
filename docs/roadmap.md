@@ -10,11 +10,15 @@ A milestone is complete only when its evidence exists for the exact reviewed com
 - Research, threat model, semantic contract and evidence rules.
 - Gate: all CI jobs green; no known blocking contract defect; review limitations. Until then status is candidate.
 
-## Phase 1a: orchestration boundary (candidate)
+## Phase 1a: orchestration boundary (verified in PR #2)
 
 Define an in-process trusted backend interface, exact-once dispatch within a call (no implicit replay), monotonic local operation IDs, bounded output retention, cancellation/deadline control, and fail-closed receipt normalization. Exercise a deterministic subprocess fixture on all CI platforms. Gate: all phase-0 and phase-1a checks green; receipt and output contract reviewed. This does not prove native process supervision, enforcement, or a wire protocol.
 
-## Phase 1b: first trusted-local execution
+## Phase 1b-Windows: first trusted-local supervisor (candidate)
+
+See docs/windows-supervisor.md for the scoped Job Object supervisor, explicit operator configuration, authorization, bounded raw output and native tests. Windows CI and review must verify this candidate. It is not a sandbox. Native failure injection, ARM64 evidence and Unix supervision remain separate gates.
+
+## Phase 1b remaining: first trusted-local execution
 
 Implement a minimal, explicit local direct-exec path; reject untrusted callers. Define executable/cwd/env authorization, native argument fidelity, no-shell default, bounded streaming, timeout/cancellation, real exit status, cleanup and indeterminate outcomes. Windows and Unix process-tree containment need native tests; never represent that containment as a sandbox. Wire schemas and golden fixtures only when real semantics exist. Gate: native CI proves no false success, bounded output and cleanup on every claimed platform, including descendant-held pipes and failure injection.
 

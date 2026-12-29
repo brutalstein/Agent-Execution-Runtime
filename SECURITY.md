@@ -1,6 +1,6 @@
 # Security and threat model
 
-The phase 1a candidate adds in-process orchestration and bounded raw-output retention for trusted backend implementations. No production subprocess backend, isolation, network service, credential management or remote access is implemented. Test-only fixture subprocesses are not a sandbox or production backend. Backend reports and capability declarations are not independent evidence of actual enforcement. Retained output may contain secrets; do not log it by default.
+The Phase 1b-Windows candidate adds a trusted-local native backend behind the in-process runtime. It is not a sandbox or remote service; only explicitly operator-approved native EXEs, trusted callers and trusted directories are supported. The job controls ordinary job members, not filesystem access, network, IPC or privileges. Required isolation/network denial are refused. Backend reports and capability declarations are not independent evidence of enforcement. Retained output may contain secrets; do not log it by default. See docs/windows-supervisor.md for exact boundaries.
 
 ## Threats for subsequent phases
 
@@ -12,6 +12,6 @@ Never claim a complete sandbox for a trusted-local backend. Do not expose truste
 
 ## Supply chain and reporting
 
-Use locked builds, review dependency updates and pin GitHub Actions to reviewed full commit SHAs. Phase 0 has no third-party Rust dependencies. Review native unsafe code separately if introduced.
+Use locked builds, review dependency updates and pin GitHub Actions to reviewed full commit SHAs. Phase 0 and 1a had no third-party Rust dependencies. Phase 1b pins windows-sys and windows-link only for the Windows backend. Review native unsafe code separately if introduced.
 
 Report suspected vulnerabilities privately to the repository maintainer, preferably through GitHub's private vulnerability reporting if enabled. Do not post exploit details publicly. No security response SLA or supported production version is promised during phase 0.
