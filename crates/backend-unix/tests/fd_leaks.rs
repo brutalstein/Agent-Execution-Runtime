@@ -99,7 +99,10 @@ fn repeated_success_failure_and_timeout_preserve_fd_inventory() {
             Outcome::Terminated(Termination::Exited(ExitReason::Code(7)))
         );
         let result = bad.execute(request(&["exit"], 10_000), &token).unwrap();
-        assert_eq!(result.outcome(), Outcome::NotStarted(NotStarted::SpawnFailed));
+        assert_eq!(
+            result.outcome(),
+            Outcome::NotStarted(NotStarted::SpawnFailed)
+        );
     };
 
     // Warm lazy host initialization before taking the reference inventory.
@@ -135,5 +138,8 @@ fn repeated_success_failure_and_timeout_preserve_fd_inventory() {
     }
 
     let after = open_fds();
-    assert_eq!(after, before, "descriptor inventory changed after 68 attempts");
+    assert_eq!(
+        after, before,
+        "descriptor inventory changed after 68 attempts"
+    );
 }

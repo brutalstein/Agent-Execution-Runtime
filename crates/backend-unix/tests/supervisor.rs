@@ -352,7 +352,10 @@ fn cancelling_one_group_does_not_interrupt_an_independent_group() {
             first_result.outcome(),
             Outcome::Terminated(Termination::Cancelled)
         );
-        assert!(!second_worker.is_finished(), "unrelated group was interrupted");
+        assert!(
+            !second_worker.is_finished(),
+            "unrelated group was interrupted"
+        );
         fs::write(second_release, b"release").unwrap();
         let second_result = second_worker.join().unwrap();
         assert!(second_result.outcome().exited_zero(), "{second_result:?}");
