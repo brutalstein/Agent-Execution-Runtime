@@ -263,3 +263,39 @@ preserving `unsafe_code = "forbid"` in `aer-cli`.
    scopes while preserving original `.aer-backup` snapshots and rolling back failed
    multi-file Claude hook updates. `aer-backend-windows` adds bounded fail-closed
    retry in `Child::member_handles()` for transient kernel teardown under 16x concurrent load.
+
+
+## ADR-0019: Phase 4b strict zero-sleep cache consistency, in-memory trigram snapshot, bounded native ops, and multi-ecosystem context engine
+
+1. **Explicit cache consistency modes & zero-sleep freshness (`cache.rs`, `planner.rs`)**:
+   Every native cache read accepts `CacheConsistencyMode` (`strict` default,
+   `watcher_assisted`, or `bypass`) and emits a typed `CacheGuarantee`
+   (`strictly_validated`, `immutable_snapshot`, `watcher_assisted_eventual`, or
+   `uncached_fresh`). `WorkspaceWatchers` uses a process-global monotonic
+   generation counter so watcher recreation or overflow can never reuse prior
+   generations. `FileStamp` guards same-tick / same-size overwrites via SHA-256
+   content digests within a 2-second racy-mtime window (`<= 256 KiB`) and fails
+   closed (`is_racy_unhashed`) for racy directories and oversized files.
+   Singleflight coalescing is race-free, deadline-bounded, and cancellable so
+   aborted or invalidated computations can never publish stale entries. `aer mcp`
+   synchronously invalidates workspace caches after every `aer_execute` call.
+2. **Bounded in-memory trigram search snapshot & cold-scan optimization (`native_ops.rs`)**:
+   Cold scans combine Windows `FILE_FLAG_SEQUENTIAL_SCAN`, single-`ReadFile`
+   sized scratch reads from `DirEntry::metadata()` hints, platform-tuned walk
+   concurrency ceilings (`8` Windows / `16` Unix), and zero-UTF8-decode raw-byte
+   `AhoCorasick` / `regex::bytes::Regex` matching. Eligible workspaces populate
+   a bounded in-memory `WorkspaceSearchSnapshot` with a 64-bit trigram bloom
+   filter and incremental single-file dirty refresh, accelerating unseen-pattern
+   and zero-sleep post-edit searches without persisting unvalidated disk indexes.
+3. **Hardened authorization & runtime execution bounds**:
+   `native_ops` tracks ancestor and nested `.gitignore` dependencies, validates
+   same-branch loose git refs, rejects git worktree `commondir` escapes outside
+   authorized workspace roots, caps growing file reads at `MAX_NATIVE_FILE_BYTES + 1`
+   during streaming, and enforces explicit ceilings on search patterns (`256`),
+   collected paths (`100,000`), log distinct keys (`100,000`), watched workspaces
+   (`32`), and singleflight keys (`256`).
+4. **Multi-ecosystem context-efficiency extractors (`context_engine.rs`)**:
+   Extends explicit `digest` extraction beyond Rust/Git to Python (`pytest`),
+   JavaScript/TypeScript (`jest`/`vitest`/`tsc`), and Go (`go test`/`go build`),
+   with flag-aware subcommand parsing (`git -C ...`, `cargo --color=never ...`)
+   and concise self-documenting MCP tool schemas.

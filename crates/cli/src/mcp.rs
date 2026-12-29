@@ -799,7 +799,7 @@ fn tool_native_definition() -> Value {
 
     json!({
         "name": "aer_native",
-        "description": "Run a zero-spawn, workspace-authorized, cached read-only native operation (pwd, path_info, stat, list_dir, find_files, search_text, read_file, count_lines, log_query, text_transform, repo_inspect, or query_output for retained output_ref).",
+        "description": "Run a zero-spawn, workspace-authorized, cached read-only native op: pwd, path_info, stat, list_dir, find_files (extensions/file_type/max_depth), search_text (pattern or patterns[], fixed_strings, count_only, extensions), read_file (path, start_line, end_line), count_lines (path or cwd+extensions+top_n), log_query (path/cwd, pattern filter, extract_field e.g. 'ip' for key=val, top_k), text_transform, repo_inspect, or query_output (output_ref).",
         "inputSchema": {
             "type": "object",
             "properties": Value::Object(props),
