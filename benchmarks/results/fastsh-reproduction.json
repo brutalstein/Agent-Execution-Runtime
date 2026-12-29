@@ -1,0 +1,329 @@
+{
+  "benchmark": "fastsh_reproduction",
+  "fixtures": "C:\\Users\\cenke\\.gemini\\antigravity\\brain\\e9e43434-caf1-4e6d-9d30-606b9f0b1ab5\\scratch\\bench_fixtures",
+  "mcp_schema": {
+    "fastsh_tools": [
+      "run",
+      "run_batch",
+      "session"
+    ],
+    "fastsh_tools_list_wire_bytes": 5380,
+    "aer_phase3b_tools": [
+      "aer_capabilities",
+      "aer_execute",
+      "aer_execute_batch",
+      "aer_diagnostics"
+    ],
+    "aer_phase3b_tools_list_wire_bytes": 2671,
+    "aer_phase4a_tools": [
+      "aer_capabilities",
+      "aer_execute",
+      "aer_execute_batch",
+      "aer_native",
+      "aer_diagnostics"
+    ],
+    "aer_phase4a_tools_list_wire_bytes": 5067
+  },
+  "workloads": {
+    "micro_pwd": {
+      "fastsh_mcp": {
+        "n": 100,
+        "min_ms": 0.365,
+        "median_ms": 0.42,
+        "p95_ms": 0.57,
+        "p99_ms": 0.649,
+        "max_ms": 0.649,
+        "mean_ms": 0.436
+      },
+      "aer4a_mcp_native": {
+        "n": 100,
+        "min_ms": 0.284,
+        "median_ms": 0.348,
+        "p95_ms": 0.488,
+        "p99_ms": 0.597,
+        "max_ms": 0.597,
+        "mean_ms": 0.364
+      },
+      "cmd_exe": {
+        "n": 20,
+        "min_ms": 9.425,
+        "median_ms": 10.073,
+        "p95_ms": 21.275,
+        "p99_ms": 21.275,
+        "max_ms": 21.275,
+        "mean_ms": 10.573
+      },
+      "powershell_5_1": {
+        "n": 10,
+        "min_ms": 167.098,
+        "median_ms": 174.306,
+        "p95_ms": 192.16,
+        "p99_ms": 192.16,
+        "max_ms": 192.16,
+        "mean_ms": 175.598
+      }
+    },
+    "repo_find_py_3500_files": {
+      "expected_py_files": 1752,
+      "fastsh_cold": {
+        "n": 3,
+        "min_ms": 24.188,
+        "median_ms": 24.568,
+        "p95_ms": 25.005,
+        "p99_ms": 25.005,
+        "max_ms": 25.005,
+        "mean_ms": 24.587
+      },
+      "fastsh_warm": {
+        "n": 20,
+        "min_ms": 2.626,
+        "median_ms": 2.789,
+        "p95_ms": 3.107,
+        "p99_ms": 3.107,
+        "max_ms": 3.107,
+        "mean_ms": 2.821
+      },
+      "aer4a_cold": {
+        "n": 5,
+        "min_ms": 8.958,
+        "median_ms": 11.76,
+        "p95_ms": 12.917,
+        "p99_ms": 12.917,
+        "max_ms": 12.917,
+        "mean_ms": 11.372
+      },
+      "aer4a_warm": {
+        "n": 20,
+        "min_ms": 0.933,
+        "median_ms": 0.968,
+        "p95_ms": 1.119,
+        "p99_ms": 1.119,
+        "max_ms": 1.119,
+        "mean_ms": 0.996
+      }
+    },
+    "repo_multi_pattern_search_6_symbols": {
+      "expected_total_matching_lines": 58,
+      "fastsh_cold": {
+        "n": 3,
+        "min_ms": 22.934,
+        "median_ms": 23.807,
+        "p95_ms": 25.174,
+        "p99_ms": 25.174,
+        "max_ms": 25.174,
+        "mean_ms": 23.972
+      },
+      "fastsh_warm": {
+        "n": 25,
+        "min_ms": 1.843,
+        "median_ms": 2.009,
+        "p95_ms": 2.297,
+        "p99_ms": 2.522,
+        "max_ms": 2.522,
+        "mean_ms": 2.03
+      },
+      "aer4a_cold": {
+        "n": 5,
+        "min_ms": 52.278,
+        "median_ms": 56.517,
+        "p95_ms": 62.462,
+        "p99_ms": 62.462,
+        "max_ms": 62.462,
+        "mean_ms": 56.81
+      },
+      "aer4a_warm": {
+        "n": 25,
+        "min_ms": 0.481,
+        "median_ms": 0.519,
+        "p95_ms": 0.63,
+        "p99_ms": 0.669,
+        "max_ms": 0.669,
+        "mean_ms": 0.535
+      }
+    },
+    "top3_largest_py_files": {
+      "expected_top1": {
+        "file": "pkg_00/sub_00/query.py",
+        "lines": 3145
+      },
+      "fastsh_cold": {
+        "n": 3,
+        "min_ms": 126.873,
+        "median_ms": 127.44,
+        "p95_ms": 131.979,
+        "p99_ms": 131.979,
+        "max_ms": 131.979,
+        "mean_ms": 128.764
+      },
+      "fastsh_warm": {
+        "n": 20,
+        "min_ms": 106.062,
+        "median_ms": 108.845,
+        "p95_ms": 113.82,
+        "p99_ms": 113.82,
+        "max_ms": 113.82,
+        "mean_ms": 109.301
+      },
+      "aer4a_cold": {
+        "n": 5,
+        "min_ms": 30.333,
+        "median_ms": 33.688,
+        "p95_ms": 35.135,
+        "p99_ms": 35.135,
+        "max_ms": 35.135,
+        "mean_ms": 33.07
+      },
+      "aer4a_warm": {
+        "n": 20,
+        "min_ms": 0.512,
+        "median_ms": 0.626,
+        "p95_ms": 0.72,
+        "p99_ms": 0.72,
+        "max_ms": 0.72,
+        "mean_ms": 0.613
+      }
+    },
+    "logs_60k_status500_and_top_ips": {
+      "expected_status_500": 1958,
+      "expected_top_ip": "10.24.0.11",
+      "fastsh_cold_count_only": {
+        "n": 3,
+        "min_ms": 14.579,
+        "median_ms": 15.3,
+        "p95_ms": 18.606,
+        "p99_ms": 18.606,
+        "max_ms": 18.606,
+        "mean_ms": 16.162
+      },
+      "fastsh_warm_count_only": {
+        "n": 25,
+        "min_ms": 2.65,
+        "median_ms": 2.894,
+        "p95_ms": 3.215,
+        "p99_ms": 3.481,
+        "max_ms": 3.481,
+        "mean_ms": 2.926
+      },
+      "aer4a_cold_count_plus_top3_ips": {
+        "n": 5,
+        "min_ms": 9.19,
+        "median_ms": 9.536,
+        "p95_ms": 10.821,
+        "p99_ms": 10.821,
+        "max_ms": 10.821,
+        "mean_ms": 9.686
+      },
+      "aer4a_warm_count_plus_top3_ips": {
+        "n": 25,
+        "min_ms": 0.399,
+        "median_ms": 0.442,
+        "p95_ms": 0.5,
+        "p99_ms": 0.544,
+        "max_ms": 0.544,
+        "mean_ms": 0.445
+      }
+    },
+    "git_head_short_sha": {
+      "expected_sha": "42a2f65",
+      "direct_git_exe": {
+        "n": 15,
+        "min_ms": 35.087,
+        "median_ms": 37.286,
+        "p95_ms": 51.711,
+        "p99_ms": 51.711,
+        "max_ms": 51.711,
+        "mean_ms": 39.275
+      },
+      "fastsh_git_exe": {
+        "n": 15,
+        "min_ms": 46.273,
+        "median_ms": 50.907,
+        "p95_ms": 57.5,
+        "p99_ms": 57.5,
+        "max_ms": 57.5,
+        "mean_ms": 51.121
+      },
+      "aer3b_mcp_git_exe": {
+        "n": 15,
+        "min_ms": 36.509,
+        "median_ms": 49.065,
+        "p95_ms": 73.51,
+        "p99_ms": 73.51,
+        "max_ms": 73.51,
+        "mean_ms": 51.225
+      },
+      "aer4a_native_repo_inspect_cold": {
+        "n": 15,
+        "min_ms": 0.577,
+        "median_ms": 0.666,
+        "p95_ms": 0.798,
+        "p99_ms": 0.798,
+        "max_ms": 0.798,
+        "mean_ms": 0.674
+      },
+      "aer4a_native_repo_inspect_warm": {
+        "n": 50,
+        "min_ms": 0.326,
+        "median_ms": 0.375,
+        "p95_ms": 0.5,
+        "p99_ms": 0.52,
+        "max_ms": 0.52,
+        "mean_ms": 0.391
+      }
+    },
+    "orphan_pipe_stall_25s_child": {
+      "expected_stdout": "WORKER_READY",
+      "fastsh_mcp": {
+        "n": 5,
+        "min_ms": 74.349,
+        "median_ms": 82.394,
+        "p95_ms": 89.477,
+        "p99_ms": 89.477,
+        "max_ms": 89.477,
+        "mean_ms": 82.018
+      },
+      "aer3b_mcp": {
+        "n": 5,
+        "min_ms": 48.374,
+        "median_ms": 49.713,
+        "p95_ms": 52.466,
+        "p99_ms": 52.466,
+        "max_ms": 52.466,
+        "mean_ms": 50.362
+      },
+      "aer4a_mcp": {
+        "n": 5,
+        "min_ms": 50.475,
+        "median_ms": 51.309,
+        "p95_ms": 56.075,
+        "p99_ms": 56.075,
+        "max_ms": 56.075,
+        "mean_ms": 52.473
+      },
+      "note": "AER terminates the orphaned 25s child inside its Windows Job Object with Cleanup::Confirmed immediately on root exit (zero 25s stall, zero leaked orphan processes)."
+    },
+    "minimal_native_process_mcp": {
+      "aer3b_mcp": {
+        "n": 30,
+        "min_ms": 6.377,
+        "median_ms": 6.936,
+        "p95_ms": 19.971,
+        "p99_ms": 20.168,
+        "max_ms": 20.168,
+        "mean_ms": 7.787
+      },
+      "aer3b_wire_bytes": 1525,
+      "aer4a_mcp": {
+        "n": 30,
+        "min_ms": 6.754,
+        "median_ms": 7.338,
+        "p95_ms": 19.167,
+        "p99_ms": 26.205,
+        "max_ms": 26.205,
+        "mean_ms": 8.291
+      },
+      "aer4a_wire_bytes": 869,
+      "wire_reduction_pct": 43.02
+    }
+  }
+}

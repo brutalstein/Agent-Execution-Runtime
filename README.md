@@ -2,9 +2,9 @@
 
 **Fast, correctness-first, cross-platform command execution engine and MCP server for developers and AI coding agents.**
 
-AER executes operator-approved native binaries directly (never through shell string rewriting), enforces strict timeouts, real-time cancellation, bounded lossless stdout/stderr capture, OS-managed process cleanup, and exposes both an installable CLI (`aer`) and a warm low-latency local stdio MCP server (`aer mcp`) that connects in one command to **Claude Code**, **OpenAI Codex**, **Cursor**, and **OpenCode**.
+AER executes operator-approved native binaries directly (never through shell string rewriting), enforces strict timeouts, real-time cancellation, bounded lossless stdout/stderr capture, OS-managed process cleanup, provides a zero-spawn workspace-authorized native acceleration layer with a correctness-first adaptive cache and deterministic context-efficiency engine, and exposes both an installable CLI (`aer`) and a warm low-latency local stdio MCP server (`aer mcp`) that connects in one command to **Google Antigravity**, **Claude Code**, **OpenAI Codex**, **Cursor**, and **OpenCode**.
 
-> **Status: Phase 3b local candidate.** Native trusted-local execution is implemented for Windows (Job Objects), Linux (`close_range` + optional delegated cgroup v2), and macOS (`posix_spawn` `CLOEXEC_DEFAULT`). **AER is not a hostile-code security sandbox.** Filesystem isolation, network denial, and speculative caching remain future milestones.
+> **Status: Phase 4a local candidate.** Verified locally on Windows 11 x86_64 (`cargo fmt`, `cargo clippy -- -D warnings`, full workspace + Phase 4a regression/differential/cache-mutation tests, and head-to-head benchmarks against Fastsh v2.0.3, RTK 0.43.0, Sill v0.6.4, and frozen Phase 3b AER). **AER is not a hostile-code security sandbox.** Linux, macOS, and Windows ARM64 require the four-platform CI gate.
 
 ---
 
@@ -64,12 +64,13 @@ aer approve git --exe "$(which git)" --cwd "$(pwd)" --allow-cwd "$(pwd)"
 
 ```bash
 # Register AER with one or all supported clients:
+aer integrate antigravity      # MCP server in ~/.gemini/config/mcp_config.json (or .agents/mcp_config.json)
 aer integrate claude           # MCP server in ~/.claude.json
 aer integrate claude --with-hook  # MCP + opt-in conservative Bash PreToolUse routing
 aer integrate codex            # Comment-preserving [mcp_servers.aer] in ~/.codex/config.toml
 aer integrate cursor           # MCP server in ~/.cursor/mcp.json
 aer integrate opencode         # MCP v2 local server in ~/.config/opencode/opencode.json
-aer integrate all              # Register across all four clients
+aer integrate all              # Register across all five clients
 
 # Preview changes safely without modifying disk:
 aer integrate all --dry-run
@@ -85,7 +86,7 @@ aer integrations doctor
 aer run -- git status --short
 ```
 
-Your AI agent now sees four compact, lossless MCP tools (`aer_capabilities`, `aer_execute`, `aer_execute_batch`, `aer_diagnostics`) backed by a warm in-process `WarmSession`.
+Your AI agent now sees five compact MCP tools (`aer_capabilities`, `aer_execute`, `aer_execute_batch`, `aer_native`, `aer_diagnostics`, `5,067 B` total schema) backed by a warm pooled `WarmSession`, correctness-first `AdaptiveCache`, and bounded `OutputRetentionStore`.
 
 ---
 
@@ -93,7 +94,8 @@ Your AI agent now sees four compact, lossless MCP tools (`aer_capabilities`, `ae
 
 | Client | Verified CLI Version | Config Target | Integration Mode | Automatic Shell Routing |
 | --- | --- | --- | --- | --- |
-| **Claude Code** | `2.1.358` | `~/.claude.json` (+ `~/.claude/settings.json`) | MCP stdio (default) + optional `PreToolUse` Bash hook (`--with-hook`) | Opt-in via `--with-hook`; rewrites only simple approved commands, never sets `permissionDecision: "allow"`, passes all pipes/redirections/expansions through untouched |
+| **Google Antigravity** | `agy 1.6.4` | `~/.gemini/config/mcp_config.json` (user) / `.agents/mcp_config.json` (project) | MCP stdio (`mcpServers.aer`) | Not supported (Antigravity does not expose a transparent shell-rewriting hook API) |
+| **Claude Code** | `2.1.358` | `~/.claude.json` (+ `~/.claude/settings.json`) | MCP stdio (default) + optional `PreToolUse` Bash hook (`--with-hook`) | Opt-in via `--with-hook`; rewrites only simple approved commands, rejects shell built-ins, never sets `permissionDecision: "allow"` |
 | **OpenAI Codex** | `codex-cli 0.179.0` | `~/.codex/config.toml` (`toml_edit`, preserves comments) | MCP stdio (`[mcp_servers.aer]`) | Not supported (Codex exposes MCP tools, not a pre-exec shell rewriter) |
 | **Cursor** | MCP `mcp.json` | `~/.cursor/mcp.json` (`mcpServers.aer`) | MCP stdio | Not supported (`beforeShellExecution` is an allow/deny guard, not a rewriter) |
 | **OpenCode** | `v2.4.5` | `~/.config/opencode/opencode.json` (`mcp.servers.aer`) | MCP local stdio (`type: "local"`) | Not enabled by default (avoids requiring Node/Bun plugin runtime) |
@@ -129,7 +131,8 @@ Reproduce locally with `cargo build --workspace --release --locked` followed by 
 ### Concurrency throughput (4 independent agent sessions, 32 executions)
 
 - **Sequential (1 session)**: `204.5 ms` wall (`156.5 ops/s`)
-- **Concurrent (4 sessions)**: `84.1 ms` wall (`380.4 ops/s`, **2.43× speedup**, per-op median `10.48 ms`, p95 `11.85 ms`)
+- **Concurrent (16 independent MCP sessions, Phase 4a)**: `307.3 ops/s` supervised processes (`0` cleanup failures) and **`3,685.0 ops/s`** native operations (`0.43 ms` @ 1 session, `2.06 ms` @ 16 sessions).
+- **Phase 4a Competitive Benchmarks**: Full empirical comparison against **Fastsh v2.0.3**, **RTK 0.43.0**, **Sill v0.6.4**, and frozen **Phase 3b AER** (including `0.348 ms` micro `pwd`, `0.519 ms` warm 6-symbol 3,500-file search, `0.442 ms` warm 60k-line log analytics, `0.375 ms` warm Git HEAD inspection, `51.31 ms` 25s orphan-pipe cleanup, and `-85.0%` MCP wire reduction on failing test suites with 5/5 diagnostic recall) is published in [benchmarks/results/REPORT.md](benchmarks/results/REPORT.md).
 
 ---
 

@@ -106,6 +106,14 @@ impl ApprovedProgram {
     pub(crate) fn environment(&self) -> &[CString] {
         &self.environment
     }
+
+    pub(crate) fn with_cwd(&self, cwd: PathBuf) -> Self {
+        Self {
+            executable: self.executable.clone(),
+            cwd,
+            environment: self.environment.clone(),
+        }
+    }
 }
 
 fn validate_alias(alias: &str) -> Result<(), ConfigError> {
@@ -125,6 +133,7 @@ fn validate_alias(alias: &str) -> Result<(), ConfigError> {
 /// remain trusted.
 pub struct UnixBackend {
     programs: Arc<BTreeMap<String, ApprovedProgram>>,
+    cwd_override: Option<PathBuf>,
     #[cfg(target_os = "linux")]
     resource_group: Option<ResourceGroupConfig>,
     unavailable: bool,
@@ -139,6 +148,7 @@ impl UnixBackend {
     ) -> Result<Self, ConfigError> {
         let backend = Self {
             programs: Arc::new(BTreeMap::new()),
+            cwd_override: None,
             #[cfg(target_os = "linux")]
             resource_group: None,
             unavailable: false,
@@ -173,6 +183,27 @@ impl UnixBackend {
         }
         Ok(Self {
             programs: Arc::clone(&self.programs),
+            cwd_override: self.cwd_override.clone(),
+            #[cfg(target_os = "linux")]
+            resource_group: self.resource_group.clone(),
+            unavailable: false,
+        })
+    }
+
+    /// Clone an unquarantined backend handle sharing its validated immutable
+    /// program table in O(1), applying an already-authorized canonical working
+    /// directory override without re-validating executables or environment blocks.
+    pub fn try_clone_session_with_cwd(&self, cwd: &Path) -> Result<Self, ConfigError> {
+        if self.unavailable {
+            return Err(ConfigError::InvalidWorkingDirectory);
+        }
+        let canon = canonical(cwd).ok_or(ConfigError::InvalidWorkingDirectory)?;
+        if !canon.is_dir() {
+            return Err(ConfigError::InvalidWorkingDirectory);
+        }
+        Ok(Self {
+            programs: Arc::clone(&self.programs),
+            cwd_override: Some(canon),
             #[cfg(target_os = "linux")]
             resource_group: self.resource_group.clone(),
             unavailable: false,
@@ -282,11 +313,16 @@ impl Backend for UnixBackend {
                 resources: ResourceEvidence::requested_not_started(requested),
             };
         };
+        let overridden = self
+            .cwd_override
+            .as_ref()
+            .map(|cwd| program.with_cwd(cwd.clone()));
+        let effective = overridden.as_ref().unwrap_or(program);
         #[cfg(target_os = "linux")]
         let (outcome, reusable) =
-            crate::native::execute(program, self.resource_group.as_ref(), request, control);
+            crate::native::execute(effective, self.resource_group.as_ref(), request, control);
         #[cfg(target_os = "macos")]
-        let (outcome, reusable) = crate::native::execute(program, request, control);
+        let (outcome, reusable) = crate::native::execute(effective, request, control);
         self.unavailable = !reusable;
         outcome
     }

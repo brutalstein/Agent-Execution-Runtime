@@ -5,13 +5,17 @@
 //! native backends (`aer-backend-windows`, `aer-backend-unix`).
 
 pub mod args;
+pub mod cache;
 pub mod config;
+pub mod context_engine;
 pub mod diagnostics;
 pub mod engine;
 pub mod error;
 pub mod integrations;
 pub mod mcp;
+pub mod native_ops;
 pub mod output;
+pub mod planner;
 pub mod profile;
 pub mod routing;
 pub mod session;
@@ -326,6 +330,7 @@ fn execute_command(
             cwd,
             timeout_ms,
             output_bytes,
+            output_mode,
             isolation,
             network,
         } => {
@@ -333,6 +338,8 @@ fn execute_command(
             let cfg = OperatorConfig::load(&resolved.path)?;
             let base_req = cfg.defaults.requirements();
             let base_lim = cfg.defaults.limits();
+            let prog_name = program.clone();
+            let prog_args = args.clone();
             let request = Request {
                 program,
                 args,
@@ -346,7 +353,59 @@ fn execute_command(
                 },
             };
             let receipt = execute_request_with_cwd(&cfg, request, cwd.as_deref(), cancellation)?;
-            emit_run_receipt(&receipt, format)
+            let mode = output_mode.unwrap_or(context_engine::OutputMode::Exact);
+            if mode == context_engine::OutputMode::Exact || format == OutputFormat::Json {
+                emit_run_receipt(&receipt, format)
+            } else {
+                let code = output::exit_code_for_outcome(receipt.outcome());
+                let exit_opt = match receipt.outcome() {
+                    aer_runtime::Outcome::Terminated(aer_runtime::Termination::Exited(
+                        aer_runtime::ExitReason::Code(c),
+                    )) => Some(c),
+                    _ => None,
+                };
+                if let aer_runtime::Output::Captured(cap) = receipt.output() {
+                    let processed = context_engine::process_output(
+                        &prog_name,
+                        &prog_args,
+                        cap.stdout(),
+                        cap.stderr(),
+                        exit_opt,
+                        mode,
+                        None,
+                    );
+                    print!("{}", processed.text);
+                }
+                Ok(code)
+            }
+        }
+        Command::Native { spec_json, fresh } => {
+            let resolved = resolve_config_path(parsed.config.as_deref())?;
+            let session = session::WarmSession::from_config_path(resolved.path, 1);
+            let workspaces = session.authorized_workspaces()?;
+            let guard = native_ops::WorkspaceGuard::new(workspaces)?;
+            let op: native_ops::NativeOp = serde_json::from_str(&spec_json).map_err(|err| {
+                CliError::new(
+                    ErrorCategory::InvalidRequest,
+                    format!("invalid native op JSON: {err}"),
+                )
+            })?;
+            let opts = native_ops::NativeExecOptions {
+                fresh,
+                config_digest: session.config_digest_hex().unwrap_or_default(),
+                ..native_ops::NativeExecOptions::default()
+            };
+            let receipt = native_ops::execute_native_op(&op, &guard, None, &opts, cancellation)?;
+            match format {
+                OutputFormat::Json => print_json(&receipt)?,
+                OutputFormat::Text => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&receipt.data).unwrap_or_else(|_| "{}".into())
+                    );
+                }
+            }
+            Ok(u8::try_from(receipt.exit_code).unwrap_or(1))
         }
         Command::Mcp { max_concurrency } => {
             serve_stdio(
@@ -570,8 +629,9 @@ fn execute_command(
                 return Ok(0);
             };
             let mut input = Vec::new();
+            const MAX_HOOK_STDIN: usize = 256 * 1024;
             std::io::stdin()
-                .take(256 * 1024)
+                .take((MAX_HOOK_STDIN + 1) as u64)
                 .read_to_end(&mut input)
                 .map_err(|err| {
                     CliError::new(
@@ -579,6 +639,10 @@ fn execute_command(
                         format!("failed reading hook payload from stdin: {err}"),
                     )
                 })?;
+            // Oversized payloads pass through cleanly to the client's original execution path.
+            if input.len() > MAX_HOOK_STDIN {
+                return Ok(0);
+            }
             let aer_exe = std::env::current_exe().map_err(|err| {
                 CliError::new(
                     ErrorCategory::IoError,

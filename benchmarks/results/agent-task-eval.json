@@ -1,0 +1,30 @@
+{
+  "benchmark": "25_check_3_track_agent_task_deterministic_engine_eval",
+  "antigravity_cli_detected": true,
+  "antigravity_version": "1.6.4",
+  "live_llm_agent_runs_status": "not_executed_in_deterministic_harness (separate opt-in live session required so private ~/.gemini/config and user model quota are not touched without explicit consent)",
+  "aer4a_cold_run": {
+    "score": {
+      "passed": 25,
+      "total": 25,
+      "all_passed": true
+    },
+    "metrics": {
+      "tool_calls": 9,
+      "elapsed_ms": 240.47,
+      "total_wire_bytes": 9403
+    }
+  },
+  "aer4a_warm_run": {
+    "score": {
+      "passed": 25,
+      "total": 25,
+      "all_passed": true
+    },
+    "metrics": {
+      "tool_calls": 9,
+      "elapsed_ms": 64.29,
+      "total_wire_bytes": 9434
+    }
+  }
+}

@@ -19,8 +19,9 @@ use aer_runtime::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED, GetLastError, HANDLE,
-        HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_INVALID_PARAMETER, ERROR_NO_DATA,
+        ERROR_PIPE_NOT_CONNECTED, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::SECURITY_ATTRIBUTES,
     Storage::FileSystem::ReadFile,
@@ -609,68 +610,115 @@ impl Child {
     /// A PID-list entry alone is not a lifetime witness; verify that an
     /// opened handle is actually associated with this job. Do not send
     /// termination signals using enumerated PIDs.
+    ///
+    /// Retries a bounded number of times if a transient job member exits
+    /// between `QueryInformationJobObject` and `OpenProcess`/`IsProcessInJob`
+    /// (`ERROR_INVALID_PARAMETER` or `in_job == 0`), while continuing to fail
+    /// closed on oversized lists, access-denied handles, or persistent mismatch.
     fn member_handles(&self) -> io::Result<Vec<OwnedHandle>> {
-        let mut list = JobProcessList {
-            assigned: 0,
-            listed: 0,
-            pids: [0; MAX_JOB_MEMBERS],
-        };
-        // SAFETY: repr(C) buffer has the documented two DWORD header
-        // fields followed by pointer-sized process IDs.
-        if unsafe {
-            QueryInformationJobObject(
-                raw(&self.job),
-                JobObjectBasicProcessIdList,
-                (&mut list as *mut JobProcessList).cast(),
-                size_of::<JobProcessList>() as u32,
-                null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let count = validate_member_snapshot(&list)?;
+        const MAX_SNAPSHOT_ATTEMPTS: usize = 8;
         // SAFETY: root handle is owned throughout cleanup.
         let root_pid = unsafe { GetProcessId(raw(&self.process)) };
         if root_pid == 0 {
             return Err(io::Error::last_os_error());
         }
-        let mut handles = Vec::with_capacity(count);
-        for &pid in &list.pids[..count] {
-            let pid = u32::try_from(pid).map_err(io::Error::other)?;
-            if pid == root_pid {
-                continue;
-            }
-            if pid == 0 {
-                return Err(io::Error::other("invalid job member PID"));
-            }
-            // SAFETY: read/query and synchronize access only; PID comes
-            // from the bounded snapshot of the owned job.
-            let handle = unsafe {
-                OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                    0,
-                    pid,
-                )
+
+        for attempt in 0..MAX_SNAPSHOT_ATTEMPTS {
+            let mut list = JobProcessList {
+                assigned: 0,
+                listed: 0,
+                pids: [0; MAX_JOB_MEMBERS],
             };
-            if handle.is_null() {
+            // SAFETY: repr(C) buffer has the documented two DWORD header
+            // fields followed by pointer-sized process IDs.
+            if unsafe {
+                QueryInformationJobObject(
+                    raw(&self.job),
+                    JobObjectBasicProcessIdList,
+                    (&mut list as *mut JobProcessList).cast(),
+                    size_of::<JobProcessList>() as u32,
+                    null_mut(),
+                )
+            } == 0
+            {
                 return Err(io::Error::last_os_error());
             }
-            // SAFETY: OpenProcess returned a fresh owned handle.
-            let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-            let mut in_job = 0;
-            // SAFETY: both handles remain live and the BOOL slot is writable.
-            if unsafe { IsProcessInJob(raw(&handle), raw(&self.job), &mut in_job) } == 0 {
-                return Err(io::Error::last_os_error());
+            let count = match validate_member_snapshot(&list) {
+                Ok(count) => count,
+                Err(err) => {
+                    if (list.assigned as usize) <= MAX_JOB_MEMBERS
+                        && attempt + 1 < MAX_SNAPSHOT_ATTEMPTS
+                    {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+
+            let mut handles = Vec::with_capacity(count);
+            let mut transient_race = false;
+            for &pid in &list.pids[..count] {
+                let pid = u32::try_from(pid).map_err(io::Error::other)?;
+                if pid == root_pid {
+                    continue;
+                }
+                if pid == 0 {
+                    return Err(io::Error::other("invalid job member PID"));
+                }
+                // SAFETY: read/query and synchronize access only; PID comes
+                // from the bounded snapshot of the owned job.
+                let handle = unsafe {
+                    OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                        0,
+                        pid,
+                    )
+                };
+                if handle.is_null() {
+                    // SAFETY: immediately read Win32 error after failed OpenProcess.
+                    let code = unsafe { GetLastError() };
+                    // Under heavy concurrent process teardown, Windows may return
+                    // ERROR_INVALID_PARAMETER or ERROR_ACCESS_DENIED for a process
+                    // already transitioning out of the job. Re-snapshot up to the
+                    // bounded retry budget and fail closed if it persists.
+                    if matches!(code, ERROR_INVALID_PARAMETER | ERROR_ACCESS_DENIED)
+                        && attempt + 1 < MAX_SNAPSHOT_ATTEMPTS
+                    {
+                        transient_race = true;
+                        break;
+                    }
+                    return Err(io::Error::from_raw_os_error(code as i32));
+                }
+                // SAFETY: OpenProcess returned a fresh owned handle.
+                let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+                let mut in_job = 0;
+                // SAFETY: both handles remain live and the BOOL slot is writable.
+                if unsafe { IsProcessInJob(raw(&handle), raw(&self.job), &mut in_job) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if in_job == 0 {
+                    if attempt + 1 < MAX_SNAPSHOT_ATTEMPTS {
+                        transient_race = true;
+                        break;
+                    }
+                    return Err(io::Error::other(
+                        "job member identity could not be verified",
+                    ));
+                }
+                handles.push(handle);
             }
-            if in_job == 0 {
-                return Err(io::Error::other(
-                    "job member identity could not be verified",
-                ));
+            if !transient_race {
+                return Ok(handles);
             }
-            handles.push(handle);
+            if matches!(self.empty_job(), Ok(true)) {
+                return Ok(Vec::new());
+            }
+            thread::sleep(Duration::from_millis(1));
         }
-        Ok(handles)
+        Err(io::Error::other(
+            "job member snapshot did not stabilize within retry budget",
+        ))
     }
 
     fn cleanup(&mut self, capture: &mut CaptureBuffer, hooks: &NativeHooks<'_>) -> Cleanup {

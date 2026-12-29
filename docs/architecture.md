@@ -226,3 +226,40 @@ preserving `unsafe_code = "forbid"` in `aer-cli`.
    executes inside the hook, never sets `permissionDecision: "allow"`, and
    passes any shell metacharacter, pipe, redirection, expansion, glob, or
    recursive `aer` command through untouched.
+
+
+## ADR-0018: Phase 4a native acceleration, adaptive cache, context engine, pooled MCP, and Antigravity integration
+
+1. **Workspace-authorized native acceleration (`native_ops.rs`)**:
+   Typed read-only in-process operations (`pwd`, `path_info`, `stat`,
+   `list_dir`, `find_files`, `search_text`, `read_file`, `count_lines`,
+   `log_query`, `text_transform`, `repo_inspect`) execute with `unsafe_code = "forbid"`
+   using SIMD `memchr`/`aho-corasick`, `regex`, and `ignore::WalkBuilder::build_parallel()`
+   with zero-syscall `DirEntry::path_is_symlink()` verification, reusable per-worker
+   read buffers, and raw-byte fast-reject. Every target path is authorized against a
+   pre-canonicalized `WorkspaceGuard` cached inside `SessionSnapshot`; symlink escapes
+   and external paths fail closed with `AuthorizationRejected`.
+2. **Correctness-first adaptive cache (`cache.rs`)**:
+   16-way sharded bounded RAM cache (64 MiB default, LRU eviction) with singleflight
+   coalescing and per-workspace `notify` filesystem watchers. Multi-file entries
+   enforce a generation barrier (`gen_before == gen_after`) and fail closed on
+   watcher errors/overflows; single-file entries re-stat OS metadata on every lookup.
+   Mutating, unknown, or external commands are NEVER cached.
+3. **Deterministic context-efficiency engine & bounded retention (`context_engine.rs`)**:
+   Explicit `exact` (default lossless), `compact`, and `digest` modes with
+   command-aware extractors for `cargo test`, Rust compiler diagnostics, `git status`,
+   `git diff`, `git log`, and generic logs. Lossy `digest` never expands output,
+   never hides failures or exit codes, and stores full raw bytes in a bounded
+   in-memory `OutputRetentionStore` (32 MiB / 64 entries / 15-minute TTL) queryable
+   via `aer_native` `op: "query_output"`.
+4. **Hardened `WarmSession`, pooled MCP, and first-class Antigravity integration**:
+   `WarmSession` upgrades `FileFingerprint` to SHA-256 content digests, reuses
+   `master_backend` in O(1) across authorized subdirectory `cwd` overrides via
+   `try_clone_session_with_cwd`, and closes concurrent quarantine races. `aer mcp`
+   eliminates 2x JSON output duplication on MCP >= `2025-06-18`, runs a reusable
+   `BoundedWorkerPool` with fair parallel batch admission and an aggregate 4 MiB
+   batch cap, and unblocks shutdown promptly during idle stdin. `aer integrate antigravity`
+   supports user (`~/.gemini/config/mcp_config.json`) and project (`.agents/mcp_config.json`)
+   scopes while preserving original `.aer-backup` snapshots and rolling back failed
+   multi-file Claude hook updates. `aer-backend-windows` adds bounded fail-closed
+   retry in `Child::member_handles()` for transient kernel teardown under 16x concurrent load.

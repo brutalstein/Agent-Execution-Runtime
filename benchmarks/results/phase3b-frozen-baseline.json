@@ -1,0 +1,58 @@
+{
+  "baseline_label": "phase-3b-frozen",
+  "git_commit": "e756115891ff6c9070fcf7a27ca934b17d95d337371c4c5be0cbcf5152c34364",
+  "phase3b_candidate_commit": "db16bbe1d3d68091ee9596134726503a231d57aea641f0eda9822311d34b5ae9",
+  "captured_at": "2026-12-29",
+  "host": {
+    "os": "Microsoft Windows 11 Pro 10.0.26300",
+    "arch": "x86_64",
+    "cpu": "AMD Ryzen 9 8945HX with Radeon Graphics (16C/32T)",
+    "memory_mb": 31968,
+    "rustc": "1.101.0 (4fe83d837 2026-12-22)",
+    "cargo": "1.101.0 (6b5fa4792 2026-12-16)"
+  },
+  "frozen_binary_sha256": "8F01E72D1675A4484F348DB89EFD72068D835959A4A6B36A1060616968B2A7C8",
+  "binary_bytes": 1717248,
+  "warmup": 5,
+  "samples": 30,
+  "workload_minimal_native": {
+    "direct_native": { "min_ms": 4.99, "median_ms": 5.48, "p95_ms": 6.31, "p99_ms": 6.41, "max_ms": 6.41 },
+    "shell_exec": { "min_ms": 16.73, "median_ms": 17.65, "p95_ms": 18.79, "p99_ms": 19.58, "max_ms": 19.58 },
+    "aer_cold_text": { "min_ms": 13.86, "median_ms": 14.83, "p95_ms": 16.18, "p99_ms": 16.65, "max_ms": 16.65 },
+    "aer_cold_json": { "min_ms": 13.89, "median_ms": 14.86, "p95_ms": 30.79, "p99_ms": 31.33, "max_ms": 31.33 },
+    "aer_warm_session": { "min_ms": 5.95, "median_ms": 6.49, "p95_ms": 7.49, "p99_ms": 7.51, "max_ms": 7.51 },
+    "aer_mcp_stdio": { "min_ms": 6.23, "median_ms": 7.13, "p95_ms": 7.70, "p99_ms": 8.13, "max_ms": 8.13 }
+  },
+  "workload_git_status": {
+    "lossless_output_bytes": 0,
+    "direct_native": { "min_ms": 39.43, "median_ms": 47.60, "p95_ms": 55.26, "p99_ms": 55.34, "max_ms": 55.34 },
+    "shell_exec": { "min_ms": 51.87, "median_ms": 61.93, "p95_ms": 73.65, "p99_ms": 74.87, "max_ms": 74.87 },
+    "aer_cold_text": { "min_ms": 57.14, "median_ms": 69.32, "p95_ms": 97.93, "p99_ms": 141.78, "max_ms": 141.78 },
+    "aer_warm_session": { "min_ms": 49.54, "median_ms": 57.85, "p95_ms": 69.16, "p99_ms": 108.09, "max_ms": 108.09 },
+    "aer_mcp_stdio": { "min_ms": 49.07, "median_ms": 59.12, "p95_ms": 126.62, "p99_ms": 175.57, "max_ms": 175.57 },
+    "rtk_filtered": { "min_ms": 139.15, "median_ms": 171.04, "p95_ms": 191.23, "p99_ms": 202.05, "max_ms": 202.05, "note": "rtk 0.43.0 filtered output (68B) vs raw lossless git status --short (0B)" }
+  },
+  "workload_failing": {
+    "aer_warm_session": { "min_ms": 6.63, "median_ms": 7.08, "p95_ms": 11.75, "p99_ms": 65.02, "max_ms": 65.02 },
+    "aer_mcp_stdio": { "min_ms": 7.14, "median_ms": 7.40, "p95_ms": 7.90, "p99_ms": 9.90, "max_ms": 9.90 }
+  },
+  "workload_concurrent_4x": {
+    "total_ops": 32,
+    "sequential_wall_ms": 234.07,
+    "sequential_ops_per_sec": 136.71,
+    "concurrent_wall_ms": 95.43,
+    "concurrent_ops_per_sec": 335.33,
+    "speedup": 2.45,
+    "per_op": { "min_ms": 10.05, "median_ms": 11.76, "p95_ms": 14.15, "p99_ms": 14.16, "max_ms": 14.16 }
+  },
+  "observed_phase3b_defects": [
+    "intermittent Windows supervisor descendant_holding_pipes_is_cleaned_up_on_root_exit CleanupUnconfirmed race in Child::member_handles",
+    "WarmSession FileFingerprint used only (len, mtime) without content hash",
+    "WarmSession rebuilt full backend on authorized subdirectory cwd overrides",
+    "MCP wrap_tool_result duplicated full JSON payload in both content[0].text and structuredContent for MCP >= 2025-06-18",
+    "MCP serve_streams blocked on stdin read preventing timely shutdown cancellation",
+    "MCP aer_execute_batch spawned raw OS threads per item instead of bounded fair worker pool",
+    "integrations.rs overwrote original .aer-backup on subsequent operations and lacked multi-file rollback for claude --with-hook",
+    "routing.rs did not strip Windows verbatim \\\\?\\ prefix before POSIX shell quoting"
+  ]
+}

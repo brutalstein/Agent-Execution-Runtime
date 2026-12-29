@@ -145,6 +145,14 @@ Evaluate OS-native and existing sandbox backends. Verify required read/write/net
 
 Use the official MCP SDK, negotiate protocol/capabilities, implement cancellation and progress with bounded tool outputs. Validate with real clients; preserve host permission checks. Gate: recorded tool discovery, successful tasks and failure behavior with pinned clients. Add independent wire conformance implementation before calling the contract interoperable.
 
+## Phase 4a: competitive performance, adaptive acceleration & empirical benchmarks (local candidate)
+
+- **Phase 3b defect resolution**: SHA-256 content-hashed `WarmSession` config/executable fingerprinting, O(1) warm `cwd` subdirectory reuse (`try_clone_session_with_cwd`), concurrent quarantine barrier, Windows Job Object `Child::member_handles` teardown-race hardening, non-clobbering `.aer-backup` preservation + multi-file Claude rollback, shell-builtin routing denylist + POSIX path normalization, non-blocking MCP shutdown, and elimination of 2× MCP `2025-06-18`+ wire duplication.
+- **First-class Google Antigravity integration**: Auto-discovery of `agy` (`1.6.4` verified), version-aware `aer integrate antigravity` / `unintegrate` / `integrations doctor` across user (`~/.gemini/config/mcp_config.json`) and project (`.agents/mcp_config.json`) scopes, and inclusion in `aer integrate all`.
+- **Native acceleration, adaptive cache & context engine**: 11 typed read-only workspace-authorized native operations (`aer_native`), 16-way sharded singleflight `AdaptiveCache` with live filesystem watcher + single-file re-stat verification (0 stale reads across randomized mutation stress), explicit `exact`/`compact`/`digest` output pipeline with bounded queryable raw retention (`query_output`), and reusable `BoundedWorkerPool` with fair parallel batch scheduling.
+- **Empirical benchmark framework (`benchmarks/`)**: Frozen Phase 3b baseline, competitor reproduction harnesses for Fastsh v2.0.3, RTK 0.43.0, and Sill v0.6.4, independent held-out + 1–16 session concurrency scaling suite, 25-check 3-track deterministic evaluation, and full evidence report in `benchmarks/results/REPORT.md`.
+- **Gate**: Local Windows x64 verification (`fmt`, `clippy -D warnings`, full workspace + Phase 4a tests, release build, and all 5 benchmark suites green). Linux, macOS, and Windows ARM64 require the four-platform CI gate.
+
 ## Phase 4: performance and context
 
 Benchmark the unoptimized backend first. Add adaptive routing, bounded raw artifacts and conservative cache only with equivalence tests. Add incremental context only when client state is known. Gate: no correctness regression, statistically supported end-to-end gains versus pinned Fastsh/RTK/native baselines.

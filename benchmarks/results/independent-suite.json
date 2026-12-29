@@ -1,0 +1,240 @@
+{
+  "benchmark": "independent_neutral_suite",
+  "held_out_repo_files": 1201,
+  "held_out_workloads": {
+    "search_4_symbols_1200_files": {
+      "cold": {
+        "n": 5,
+        "min_ms": 25.342,
+        "median_ms": 26.498,
+        "p95_ms": 27.422,
+        "p99_ms": 27.422,
+        "max_ms": 27.422,
+        "mean_ms": 26.28
+      },
+      "warm": {
+        "n": 30,
+        "min_ms": 0.384,
+        "median_ms": 0.466,
+        "p95_ms": 0.603,
+        "p99_ms": 0.604,
+        "max_ms": 0.604,
+        "mean_ms": 0.482
+      }
+    },
+    "read_file_51_lines": {
+      "cold": {
+        "n": 10,
+        "min_ms": 0.457,
+        "median_ms": 0.593,
+        "p95_ms": 0.852,
+        "p99_ms": 0.852,
+        "max_ms": 0.852,
+        "mean_ms": 0.603
+      },
+      "warm": {
+        "n": 50,
+        "min_ms": 0.313,
+        "median_ms": 0.38,
+        "p95_ms": 0.479,
+        "p99_ms": 0.52,
+        "max_ms": 0.52,
+        "mean_ms": 0.394
+      }
+    }
+  },
+  "concurrency_scaling_process": [
+    {
+      "sessions": 1,
+      "total_ops": 8,
+      "wall_ms": 96.97,
+      "throughput_ops_per_sec": 82.5,
+      "per_op": {
+        "n": 8,
+        "min_ms": 6.503,
+        "median_ms": 6.924,
+        "p95_ms": 7.355,
+        "p99_ms": 7.355,
+        "max_ms": 7.355,
+        "mean_ms": 6.9
+      }
+    },
+    {
+      "sessions": 2,
+      "total_ops": 16,
+      "wall_ms": 116.36,
+      "throughput_ops_per_sec": 137.5,
+      "per_op": {
+        "n": 16,
+        "min_ms": 7.807,
+        "median_ms": 8.862,
+        "p95_ms": 9.647,
+        "p99_ms": 9.647,
+        "max_ms": 9.647,
+        "mean_ms": 8.787
+      }
+    },
+    {
+      "sessions": 4,
+      "total_ops": 32,
+      "wall_ms": 148.23,
+      "throughput_ops_per_sec": 215.9,
+      "per_op": {
+        "n": 32,
+        "min_ms": 10.947,
+        "median_ms": 11.833,
+        "p95_ms": 12.669,
+        "p99_ms": 13.275,
+        "max_ms": 13.275,
+        "mean_ms": 11.875
+      }
+    },
+    {
+      "sessions": 8,
+      "total_ops": 64,
+      "wall_ms": 226.13,
+      "throughput_ops_per_sec": 283.0,
+      "per_op": {
+        "n": 64,
+        "min_ms": 17.064,
+        "median_ms": 19.44,
+        "p95_ms": 20.937,
+        "p99_ms": 21.113,
+        "max_ms": 21.113,
+        "mean_ms": 19.32
+      }
+    },
+    {
+      "sessions": 16,
+      "total_ops": 128,
+      "wall_ms": 416.47,
+      "throughput_ops_per_sec": 307.3,
+      "per_op": {
+        "n": 128,
+        "min_ms": 30.059,
+        "median_ms": 37.592,
+        "p95_ms": 40.597,
+        "p99_ms": 42.515,
+        "max_ms": 42.564,
+        "mean_ms": 37.317
+      }
+    }
+  ],
+  "concurrency_scaling_native": [
+    {
+      "sessions": 1,
+      "total_ops": 25,
+      "wall_ms": 37.15,
+      "throughput_ops_per_sec": 673.0,
+      "per_op": {
+        "n": 25,
+        "min_ms": 0.333,
+        "median_ms": 0.432,
+        "p95_ms": 0.508,
+        "p99_ms": 0.556,
+        "max_ms": 0.556,
+        "mean_ms": 0.426
+      }
+    },
+    {
+      "sessions": 2,
+      "total_ops": 50,
+      "wall_ms": 41.83,
+      "throughput_ops_per_sec": 1195.4,
+      "per_op": {
+        "n": 50,
+        "min_ms": 0.369,
+        "median_ms": 0.578,
+        "p95_ms": 0.728,
+        "p99_ms": 0.795,
+        "max_ms": 0.795,
+        "mean_ms": 0.554
+      }
+    },
+    {
+      "sessions": 4,
+      "total_ops": 100,
+      "wall_ms": 47.05,
+      "throughput_ops_per_sec": 2125.3,
+      "per_op": {
+        "n": 100,
+        "min_ms": 0.439,
+        "median_ms": 0.699,
+        "p95_ms": 0.866,
+        "p99_ms": 0.939,
+        "max_ms": 0.939,
+        "mean_ms": 0.684
+      }
+    },
+    {
+      "sessions": 8,
+      "total_ops": 200,
+      "wall_ms": 62.62,
+      "throughput_ops_per_sec": 3193.7,
+      "per_op": {
+        "n": 200,
+        "min_ms": 0.52,
+        "median_ms": 1.024,
+        "p95_ms": 1.511,
+        "p99_ms": 1.71,
+        "max_ms": 1.791,
+        "mean_ms": 1.022
+      }
+    },
+    {
+      "sessions": 16,
+      "total_ops": 400,
+      "wall_ms": 108.55,
+      "throughput_ops_per_sec": 3685.0,
+      "per_op": {
+        "n": 400,
+        "min_ms": 0.585,
+        "median_ms": 2.062,
+        "p95_ms": 3.115,
+        "p99_ms": 3.465,
+        "max_ms": 3.563,
+        "mean_ms": 2.059
+      }
+    }
+  ],
+  "reliability": {
+    "cancellation_latency": {
+      "n": 5,
+      "min_ms": 2.743,
+      "median_ms": 11.152,
+      "p95_ms": 16.14,
+      "p99_ms": 16.14,
+      "max_ms": 16.14,
+      "mean_ms": 9.902
+    },
+    "cache_stats": {
+      "coalesced_hits": 0,
+      "current_bytes": 3633,
+      "enabled": true,
+      "entries": 2,
+      "evictions": 0,
+      "hits": 80,
+      "invalidations": 0,
+      "max_bytes": 67108864,
+      "misses": 2,
+      "watched_workspaces": 1,
+      "watcher_overflows": 0
+    },
+    "telemetry": {
+      "batch_ops": 0,
+      "cached_native_ops": 80,
+      "default_output_mode": "exact",
+      "direct_process_ops": 0,
+      "in_process_native_ops": 17,
+      "native_ops_enabled": true,
+      "passthrough_ops": 0,
+      "saved_output_bytes": 0,
+      "total_emitted_output_bytes": 0,
+      "total_native_elapsed_us": 178203,
+      "total_operations": 102,
+      "total_process_elapsed_us": 299307,
+      "total_raw_output_bytes": 0,
+      "warm_process_ops": 5
+    }
+  }
+}

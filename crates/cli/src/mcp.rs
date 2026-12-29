@@ -3,25 +3,26 @@
 //! Supported MCP specification revisions:
 //! `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`.
 //!
-//! Guarantees:
-//! - Exclusively owns `stdout` for newline-delimited JSON-RPC 2.0 frames (no
-//!   diagnostic or workload output ever contaminates protocol stdout).
-//! - Enforces a strict decode-time frame bound (`MAX_MCP_MESSAGE_BYTES`).
-//! - Executes all commands through [`WarmSession`] -> `aer_runtime::Runtime` ->
-//!   native backend (never a secondary spawner, never auto-approves executables).
-//! - Bounded concurrency with fail-fast backpressure and duplicate in-flight
-//!   request-ID rejection.
-//! - Real-time `notifications/cancelled` wired directly to per-request
-//!   [`CancellationToken`]s without disturbing concurrent operations.
-//! - Clean shutdown on stdin EOF or process cancellation: cancels and joins all
-//!   in-flight workers before exiting.
+//! Phase 4a upgrades:
+//! - Reusable bounded worker pool (eliminates per-request OS thread creation).
+//! - Non-blocking shutdown during idle stdin via dedicated bounded reader thread.
+//! - Non-duplicated MCP responses on `2025-06-18`+ (`content[0].text` carries a
+//!   compact human/model summary instead of repeating the full `structuredContent`
+//!   JSON twice).
+//! - Integrated `aer_native` acceleration tool backed by `AdaptiveCache`,
+//!   `WorkspaceGuard`, and `OutputRetentionStore` (`query_output`).
+//! - Fair bounded parallel batch execution with aggregate response budget.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        mpsc::{self, RecvTimeoutError},
+    },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use aer_protocol::{CONTRACT_REVISION, Isolation, Network};
@@ -33,10 +34,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    cache::{AdaptiveCache, DEFAULT_MAX_CACHE_BYTES},
     config::{ResolvedConfigPath, resolve_config_path},
+    context_engine::{OutputMode, OutputRetentionStore, process_output},
     diagnostics::run_doctor,
     error::CliError,
+    native_ops::{NativeExecOptions, NativeOp, execute_native_op},
     output::encode_base64,
+    planner::{
+        ExecutionStrategy, LocalTelemetry, default_output_mode_from_env, native_ops_enabled,
+        plan_process_decision,
+    },
     session::{DEFAULT_MAX_CONCURRENCY, SessionExecRequest, SessionReceipt, WarmSession},
 };
 
@@ -44,6 +52,8 @@ use crate::{
 pub const MAX_MCP_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum number of commands permitted in one `aer_execute_batch` invocation.
 pub const MAX_BATCH_COMMANDS: usize = 16;
+/// Aggregate output budget across a single batch response (4 MiB).
+pub const MAX_BATCH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -77,6 +87,104 @@ impl RequestIdKey {
     }
 }
 
+/// Shared per-server runtime state reused across every MCP worker.
+struct McpRuntimeState {
+    session: WarmSession,
+    resolved: ResolvedConfigPath,
+    cache: AdaptiveCache,
+    retention: OutputRetentionStore,
+    telemetry: LocalTelemetry,
+}
+
+type WorkerJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Reusable bounded FIFO worker pool eliminating per-request OS thread spawn overhead.
+struct BoundedWorkerPool {
+    queue: Arc<(Mutex<PoolQueue>, Condvar)>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+struct PoolQueue {
+    jobs: VecDeque<WorkerJob>,
+    closed: bool,
+}
+
+impl BoundedWorkerPool {
+    fn new(size: usize, prefix: &str) -> Self {
+        let count = size.max(1);
+        let queue = Arc::new((
+            Mutex::new(PoolQueue {
+                jobs: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let mut workers = Vec::with_capacity(count);
+        for idx in 0..count {
+            let q = Arc::clone(&queue);
+            let name = format!("{prefix}-{idx}");
+            if let Ok(handle) = thread::Builder::new().name(name).spawn(move || {
+                loop {
+                    let job = {
+                        let (lock, cvar) = &*q;
+                        let Ok(mut guard) = lock.lock() else {
+                            break;
+                        };
+                        while guard.jobs.is_empty() && !guard.closed {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if let Some(job) = guard.jobs.pop_front() {
+                            job
+                        } else if guard.closed {
+                            break;
+                        } else {
+                            continue;
+                        }
+                    };
+                    job();
+                }
+            }) {
+                workers.push(handle);
+            }
+        }
+        Self { queue, workers }
+    }
+
+    fn submit(&self, job: WorkerJob) -> Result<(), &'static str> {
+        let (lock, cvar) = &*self.queue;
+        let mut guard = lock.lock().map_err(|_| "worker pool lock poisoned")?;
+        if guard.closed {
+            return Err("worker pool is shutting down");
+        }
+        guard.jobs.push_back(job);
+        cvar.notify_one();
+        Ok(())
+    }
+
+    fn shutdown(self) {
+        {
+            let (lock, cvar) = &*self.queue;
+            if let Ok(mut guard) = lock.lock() {
+                guard.closed = true;
+                cvar.notify_all();
+            }
+        }
+        for h in self.workers {
+            let _ = h.join();
+        }
+    }
+}
+
+enum ReaderEvent {
+    Line(Vec<u8>),
+    TooLarge,
+    Eof,
+    Error,
+}
+
 /// Run the MCP server over the process's real `stdin` / `stdout`.
 pub fn serve_stdio(
     config_path: Option<&std::path::Path>,
@@ -87,7 +195,7 @@ pub fn serve_stdio(
     let stdin = io::stdin();
     let stdout = io::stdout();
     serve_streams(
-        BufReader::new(stdin.lock()),
+        BufReader::new(stdin),
         stdout,
         resolved,
         max_concurrency,
@@ -97,7 +205,7 @@ pub fn serve_stdio(
 
 /// Run the MCP server over arbitrary `Read` + `Write` streams (used by both
 /// `serve_stdio` and deterministic in-process integration tests).
-pub fn serve_streams<R: BufRead, W: Write + Send + 'static>(
+pub fn serve_streams<R: BufRead + Send + 'static, W: Write + Send + 'static>(
     mut reader: R,
     writer: W,
     resolved_config: ResolvedConfigPath,
@@ -105,30 +213,51 @@ pub fn serve_streams<R: BufRead, W: Write + Send + 'static>(
     shutdown: &CancellationToken,
 ) -> Result<(), CliError> {
     let concurrency = max_concurrency.clamp(1, crate::session::HARD_MAX_CONCURRENCY);
-    let session = Arc::new(WarmSession::from_config_path(
-        resolved_config.path.clone(),
-        concurrency,
-    ));
-    let resolved_arc = Arc::new(resolved_config);
+    let state = Arc::new(McpRuntimeState {
+        session: WarmSession::from_config_path(resolved_config.path.clone(), concurrency),
+        resolved: resolved_config,
+        cache: AdaptiveCache::new(DEFAULT_MAX_CACHE_BYTES),
+        retention: OutputRetentionStore::default_bounded(),
+        telemetry: LocalTelemetry::default(),
+    });
     let out = Arc::new(Mutex::new(BufWriter::with_capacity(16 * 1024, writer)));
     let in_flight: Arc<Mutex<HashMap<RequestIdKey, CancellationToken>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let pool = BoundedWorkerPool::new(concurrency, "aer-mcp-worker");
+
+    // Dedicated bounded reader thread so Ctrl+C / shutdown unblocks promptly even
+    // while stdin is open and idle.
+    let (tx, rx) = mpsc::sync_channel::<ReaderEvent>(64);
+    let reader_handle = thread::Builder::new()
+        .name("aer-mcp-reader".into())
+        .spawn(move || {
+            let mut line_buf = Vec::with_capacity(4096);
+            loop {
+                line_buf.clear();
+                let ev = match read_bounded_line(&mut reader, &mut line_buf, MAX_MCP_MESSAGE_BYTES)
+                {
+                    Ok(BoundedRead::Eof) => ReaderEvent::Eof,
+                    Ok(BoundedRead::TooLarge) => ReaderEvent::TooLarge,
+                    Ok(BoundedRead::Line) => ReaderEvent::Line(line_buf.clone()),
+                    Err(_) => ReaderEvent::Error,
+                };
+                let stop = matches!(ev, ReaderEvent::Eof | ReaderEvent::Error);
+                if tx.send(ev).is_err() || stop {
+                    break;
+                }
+            }
+        });
+
     let mut initialized = false;
     let mut negotiated_version = SUPPORTED_PROTOCOL_VERSIONS[0].to_owned();
 
-    let mut line_buf = Vec::with_capacity(4096);
     loop {
         if shutdown.is_cancelled() {
             break;
         }
-        // Reap finished worker handles periodically so memory stays bounded.
-        workers.retain(|h| !h.is_finished());
-
-        line_buf.clear();
-        match read_bounded_line(&mut reader, &mut line_buf, MAX_MCP_MESSAGE_BYTES) {
-            Ok(BoundedRead::Eof) => break,
-            Ok(BoundedRead::TooLarge) => {
+        let line_bytes = match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(ReaderEvent::Line(bytes)) => bytes,
+            Ok(ReaderEvent::TooLarge) => {
                 send_error(
                     &out,
                     Value::Null,
@@ -139,11 +268,12 @@ pub fn serve_streams<R: BufRead, W: Write + Send + 'static>(
                 );
                 continue;
             }
-            Ok(BoundedRead::Line) => {}
-            Err(_) => break,
-        }
+            Ok(ReaderEvent::Eof) | Ok(ReaderEvent::Error) => break,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
 
-        let trimmed = trim_ascii_whitespace(&line_buf);
+        let trimmed = trim_ascii_whitespace(&line_bytes);
         if trimmed.is_empty() {
             continue;
         }
@@ -251,7 +381,7 @@ pub fn serve_streams<R: BufRead, W: Write + Send + 'static>(
                         "name": "aer",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "AER executes operator-approved native binaries directly with strict timeouts, cancellation, bounded lossless output capture, and OS process cleanup. Call `aer_capabilities` to inspect approved aliases before calling `aer_execute`."
+                    "instructions": "AER executes operator-approved native binaries (`aer_execute`, `aer_execute_batch`) and zero-spawn read-only workspace operations (`aer_native`: find_files, search_text, read_file, count_lines, log_query, stat, list_dir, repo_inspect, query_output) with verified caching, bounded output, and strict process cleanup."
                 });
                 send_result(&out, req_id, result);
             }
@@ -329,47 +459,34 @@ pub fn serve_streams<R: BufRead, W: Write + Send + 'static>(
                     map.insert(id_key.clone(), token.clone());
                 }
 
-                let session_c = Arc::clone(&session);
-                let resolved_c = Arc::clone(&resolved_arc);
+                let state_c = Arc::clone(&state);
                 let out_c = Arc::clone(&out);
                 let in_flight_c = Arc::clone(&in_flight);
                 let proto_ver = negotiated_version.clone();
-
                 let worker_id_key = id_key.clone();
                 let worker_req_id = req_id.clone();
-                let handle =
-                    thread::Builder::new()
-                        .name("aer-mcp-worker".into())
-                        .spawn(move || {
-                            let response = dispatch_tool_call(
-                                &session_c,
-                                &resolved_c,
-                                call,
-                                &token,
-                                &proto_ver,
-                            );
-                            if let Ok(mut map) = in_flight_c.lock() {
-                                map.remove(&worker_id_key);
-                            }
-                            match response {
-                                Ok(result) => send_result(&out_c, worker_req_id, result),
-                                Err((code, msg)) => send_error(&out_c, worker_req_id, code, msg),
-                            }
-                        });
 
-                match handle {
-                    Ok(h) => workers.push(h),
-                    Err(err) => {
-                        if let Ok(mut map) = in_flight.lock() {
-                            map.remove(&id_key);
-                        }
-                        send_error(
-                            &out,
-                            req_id,
-                            JSONRPC_OVERLOADED,
-                            format!("failed to spawn worker thread: {err}"),
-                        );
+                let submit_res = pool.submit(Box::new(move || {
+                    let response = dispatch_tool_call(&state_c, call, &token, &proto_ver);
+                    if let Ok(mut map) = in_flight_c.lock() {
+                        map.remove(&worker_id_key);
                     }
+                    match response {
+                        Ok(result) => send_result(&out_c, worker_req_id, result),
+                        Err((code, msg)) => send_error(&out_c, worker_req_id, code, msg),
+                    }
+                }));
+
+                if let Err(err) = submit_res {
+                    if let Ok(mut map) = in_flight.lock() {
+                        map.remove(&id_key);
+                    }
+                    send_error(
+                        &out,
+                        req_id,
+                        JSONRPC_OVERLOADED,
+                        format!("failed to schedule tool call: {err}"),
+                    );
                 }
             }
             _ => {
@@ -384,14 +501,19 @@ pub fn serve_streams<R: BufRead, W: Write + Send + 'static>(
     }
 
     // Disconnect / shutdown cleanup: cancel all in-flight operations and join
-    // every worker so native Job Objects and cgroups terminate cleanly before exit.
+    // every pooled worker so native Job Objects and cgroups terminate cleanly before exit.
     if let Ok(map) = in_flight.lock() {
         for token in map.values() {
             token.cancel();
         }
     }
-    for handle in workers {
-        let _ = handle.join();
+    pool.shutdown();
+    // Do not block forever joining the reader thread if shutdown was triggered
+    // while real stdin is still open; detach cleanly on shutdown, join on EOF.
+    if !shutdown.is_cancelled()
+        && let Ok(h) = reader_handle
+    {
+        let _ = h.join();
     }
     Ok(())
 }
@@ -413,7 +535,6 @@ fn read_bounded_line<R: BufRead>(
         return Ok(BoundedRead::Eof);
     }
     if buf.len() > max_bytes && buf.last() != Some(&b'\n') {
-        // Drain the rest of the oversized line without allocating it into memory.
         loop {
             let available = reader.fill_buf()?;
             if available.is_empty() {
@@ -488,12 +609,12 @@ fn write_frame<W: Write>(out: &Mutex<BufWriter<W>>, frame: &Value) {
     }
 }
 
-/// Compact, low-token-overhead MCP tool definitions.
+/// Compact, low-token-overhead MCP tool definitions (5 tools total, zero schema bloat).
 pub fn tool_definitions() -> Value {
-    json!([
-        {
+    Value::Array(vec![
+        json!({
             "name": "aer_capabilities",
-            "description": "Inspect AER runtime capabilities, policy, and operator-approved program aliases (read-only, env values redacted).",
+            "description": "Inspect AER runtime capabilities, approved aliases, native ops, cache, and local telemetry (read-only, secrets redacted).",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -505,10 +626,10 @@ pub fn tool_definitions() -> Value {
                 "idempotentHint": true,
                 "openWorldHint": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "aer_execute",
-            "description": "Execute one operator-approved native program directly (no shell) with bounded lossless output, timeout, cancellation, and verified process cleanup.",
+            "description": "Execute one operator-approved native program directly (no shell) with bounded output, optional compact/digest mode, timeout, cancellation, and verified cleanup.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -521,6 +642,7 @@ pub fn tool_definitions() -> Value {
                     "cwd": { "type": "string", "description": "Optional working directory within operator-approved workspace roots" },
                     "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 300000 },
                     "max_output_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576 },
+                    "output_mode": { "type": "string", "enum": ["exact", "compact", "digest"], "description": "Output representation: exact (default lossless), compact, or digest (retains full raw output under output_ref)" },
                     "include_base64": { "type": "boolean", "description": "Always include base64 bytes even when output is valid UTF-8" }
                 },
                 "required": ["program"],
@@ -530,10 +652,10 @@ pub fn tool_definitions() -> Value {
                 "readOnlyHint": false,
                 "openWorldHint": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "aer_execute_batch",
-            "description": "Execute up to 16 approved native commands in explicit sequential (default) or caller-requested parallel mode, returning independent per-command receipts in order.",
+            "description": "Execute up to 16 approved commands in sequential (default) or caller-requested parallel mode with bounded concurrency and ordered receipts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -549,6 +671,7 @@ pub fn tool_definitions() -> Value {
                                 "cwd": { "type": "string" },
                                 "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 300000 },
                                 "max_output_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576 },
+                                "output_mode": { "type": "string", "enum": ["exact", "compact", "digest"] },
                                 "include_base64": { "type": "boolean" }
                             },
                             "required": ["program"],
@@ -562,7 +685,7 @@ pub fn tool_definitions() -> Value {
                     },
                     "stop_on_error": {
                         "type": "boolean",
-                        "description": "In sequential mode, stop after the first non-zero/failed command (default true)"
+                        "description": "In sequential mode, stop after the first failing command (default true)"
                     }
                 },
                 "required": ["commands"],
@@ -572,10 +695,11 @@ pub fn tool_definitions() -> Value {
                 "readOnlyHint": false,
                 "openWorldHint": false
             }
-        },
-        {
+        }),
+        tool_native_definition(),
+        json!({
             "name": "aer_diagnostics",
-            "description": "Run AER readiness diagnostics (backend, config validity, resource governance, isolation limits, approved programs).",
+            "description": "Run AER readiness diagnostics, cache stats, and privacy-preserving local telemetry (secrets redacted).",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -587,8 +711,100 @@ pub fn tool_definitions() -> Value {
                 "idempotentHint": true,
                 "openWorldHint": false
             }
-        }
+        }),
     ])
+}
+
+fn tool_native_definition() -> Value {
+    let mut props = serde_json::Map::new();
+    props.insert(
+        "op".into(),
+        json!({
+            "type": "string",
+            "enum": [
+                "pwd", "path_info", "stat", "list_dir", "find_files",
+                "search_text", "read_file", "count_lines", "log_query",
+                "text_transform", "repo_inspect", "query_output"
+            ]
+        }),
+    );
+    for key in [
+        "path",
+        "cwd",
+        "pattern",
+        "extract_field",
+        "extract_regex",
+        "output_ref",
+    ] {
+        props.insert(key.into(), json!({ "type": "string" }));
+    }
+    props.insert(
+        "file_type".into(),
+        json!({ "type": "string", "enum": ["file", "dir"] }),
+    );
+    props.insert(
+        "transform".into(),
+        json!({ "type": "string", "enum": ["head", "tail", "sort", "uniq_count", "filter"] }),
+    );
+    props.insert(
+        "stream".into(),
+        json!({ "type": "string", "enum": ["stdout", "stderr", "combined"] }),
+    );
+    for key in ["patterns", "extensions"] {
+        props.insert(
+            key.into(),
+            json!({ "type": "array", "items": { "type": "string" } }),
+        );
+    }
+    for key in [
+        "fixed_strings",
+        "case_insensitive",
+        "respect_gitignore",
+        "include_hidden",
+        "count_only",
+        "files_only",
+        "line_numbers",
+        "reverse",
+        "fresh",
+    ] {
+        props.insert(key.into(), json!({ "type": "boolean" }));
+    }
+    for (key, min, max) in [
+        ("max_matches", 1u64, 10_000u64),
+        ("max_results", 1, 50_000),
+        ("max_entries", 1, 10_000),
+        ("max_depth", 1, 256),
+        ("start_line", 1, 10_000_000),
+        ("end_line", 1, 10_000_000),
+        ("top_n", 1, 200),
+        ("top_k", 1, 100),
+        ("max_samples", 0, 200),
+        ("limit", 1, 100_000),
+        ("timeout_ms", 1, 300_000),
+        ("max_output_bytes", 1, 1_048_576),
+    ] {
+        props.insert(
+            key.into(),
+            json!({ "type": "integer", "minimum": min, "maximum": max }),
+        );
+    }
+
+    json!({
+        "name": "aer_native",
+        "description": "Run a zero-spawn, workspace-authorized, cached read-only native operation (pwd, path_info, stat, list_dir, find_files, search_text, read_file, count_lines, log_query, text_transform, repo_inspect, or query_output for retained output_ref).",
+        "inputSchema": {
+            "type": "object",
+            "properties": Value::Object(props),
+            "required": ["op"],
+            "additionalProperties": false
+        },
+        "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        }
+    })
 }
 
 #[derive(Deserialize)]
@@ -607,6 +823,7 @@ struct ExecuteToolArgs {
     cwd: Option<String>,
     timeout_ms: Option<u64>,
     max_output_bytes: Option<usize>,
+    output_mode: Option<String>,
     #[serde(default)]
     include_base64: bool,
 }
@@ -630,8 +847,7 @@ fn default_stop_on_error() -> bool {
 }
 
 fn dispatch_tool_call(
-    session: &Arc<WarmSession>,
-    resolved: &ResolvedConfigPath,
+    state: &Arc<McpRuntimeState>,
     call: ToolCallParams,
     token: &CancellationToken,
     proto_version: &str,
@@ -648,7 +864,7 @@ fn dispatch_tool_call(
                     "`aer_capabilities` takes no arguments".into(),
                 ));
             }
-            let report = run_doctor(resolved);
+            let report = run_doctor(&state.resolved);
             let aliases: Vec<Value> = report
                 .programs
                 .iter()
@@ -660,6 +876,16 @@ fn dispatch_tool_call(
                     })
                 })
                 .collect();
+            let cache_stats = state.cache.stats();
+            let telem = state.telemetry.snapshot();
+            let summary = format!(
+                "aer {} ready={} aliases={} native_ops={} cache_hits={}",
+                env!("CARGO_PKG_VERSION"),
+                report.ready_to_execute,
+                aliases.len(),
+                telem.native_ops_enabled,
+                cache_stats.hits
+            );
             let structured = json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "contract": CONTRACT_REVISION,
@@ -667,15 +893,23 @@ fn dispatch_tool_call(
                 "arch": std::env::consts::ARCH,
                 "native_backend": report.native_backend,
                 "ready_to_execute": report.ready_to_execute,
-                "session_id": session.session_id(),
-                "max_concurrency": session.max_concurrency(),
-                "quarantined": session.is_quarantined(),
+                "session_id": state.session.session_id(),
+                "max_concurrency": state.session.max_concurrency(),
+                "quarantined": state.session.is_quarantined(),
                 "filesystem_isolation": report.filesystem_isolation.state.as_str(),
                 "network_deny": report.network_deny.state.as_str(),
                 "resource_governance": report.resource_governance.state.as_str(),
+                "native_ops_enabled": telem.native_ops_enabled,
+                "cache": cache_stats,
+                "telemetry": telem,
                 "approved_programs": aliases,
             });
-            Ok(wrap_tool_result(structured, false, supports_structured))
+            Ok(wrap_tool_result(
+                structured,
+                summary,
+                false,
+                supports_structured,
+            ))
         }
         "aer_diagnostics" => {
             if !call.arguments.is_null()
@@ -686,11 +920,29 @@ fn dispatch_tool_call(
                     "`aer_diagnostics` takes no arguments".into(),
                 ));
             }
-            let report = run_doctor(resolved);
-            let structured = serde_json::to_value(&report)
+            let report = run_doctor(&state.resolved);
+            let summary = format!(
+                "aer doctor: status={} ready={} programs={}",
+                report.execution_status,
+                report.ready_to_execute,
+                report.programs.len()
+            );
+            let mut structured = serde_json::to_value(&report)
                 .map_err(|e| (JSONRPC_INVALID_PARAMS, format!("serialization error: {e}")))?;
+            if let Some(obj) = structured.as_object_mut() {
+                obj.insert("cache".into(), json!(state.cache.stats()));
+                obj.insert("telemetry".into(), json!(state.telemetry.snapshot()));
+                obj.insert(
+                    "retained_outputs".into(),
+                    json!({
+                        "entries": state.retention.entry_count(),
+                        "bytes": state.retention.current_bytes(),
+                    }),
+                );
+            }
             Ok(wrap_tool_result(
                 structured,
+                summary,
                 !report.ready_to_execute,
                 supports_structured,
             ))
@@ -702,9 +954,15 @@ fn dispatch_tool_call(
                     format!("invalid `aer_execute` arguments: {err}"),
                 )
             })?;
-            let (structured, is_err) = run_one_tool_exec(session, args, token);
-            Ok(wrap_tool_result(structured, is_err, supports_structured))
+            let (structured, summary, is_err) = run_one_tool_exec(state, args, token);
+            Ok(wrap_tool_result(
+                structured,
+                summary,
+                is_err,
+                supports_structured,
+            ))
         }
+        "aer_native" => dispatch_native_tool(state, call.arguments, token, supports_structured),
         "aer_execute_batch" => {
             let batch: ExecuteBatchArgs =
                 serde_json::from_value(call.arguments).map_err(|err| {
@@ -729,12 +987,16 @@ fn dispatch_tool_call(
                 ));
             }
 
-            let mut results: Vec<Value> = Vec::with_capacity(batch.commands.len());
+            let batch_started = Instant::now();
+            let count = batch.commands.len();
+            // Enforce aggregate response budget across all batch items.
+            let per_cmd_cap = (MAX_BATCH_RESPONSE_BYTES / count).clamp(4096, 1_048_576);
+            let mut results: Vec<Value> = Vec::with_capacity(count);
             let mut any_error = false;
             let mut stopped_early = false;
 
             if batch.mode == "sequential" {
-                for (index, cmd) in batch.commands.into_iter().enumerate() {
+                for (index, mut cmd) in batch.commands.into_iter().enumerate() {
                     if token.is_cancelled() {
                         stopped_early = true;
                         any_error = true;
@@ -746,7 +1008,11 @@ fn dispatch_tool_call(
                         }));
                         break;
                     }
-                    let (mut res, is_err) = run_one_tool_exec(session, cmd, token);
+                    cmd.max_output_bytes = Some(
+                        cmd.max_output_bytes
+                            .map_or(per_cmd_cap, |v| v.min(per_cmd_cap)),
+                    );
+                    let (mut res, _, is_err) = run_one_tool_exec(state, cmd, token);
                     if let Some(map) = res.as_object_mut() {
                         map.insert("index".into(), json!(index));
                     }
@@ -760,63 +1026,280 @@ fn dispatch_tool_call(
                     }
                 }
             } else {
-                // Explicit caller-requested parallel mode, bounded by session concurrency.
-                let handles: Vec<(usize, JoinHandle<(Value, bool)>)> = batch
-                    .commands
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, cmd)| {
-                        let s = Arc::clone(session);
-                        let t = token.clone();
-                        let h = thread::spawn(move || run_one_tool_exec(&s, cmd, &t));
-                        (index, h)
-                    })
-                    .collect();
+                // Fair bounded parallel batch execution: share a bounded pool sized to
+                // `min(count, session.max_concurrency())` so all commands execute fairly
+                // without hitting spurious concurrency rejections or spawning unbounded threads.
+                let parallel_width = count.min(state.session.max_concurrency()).max(1);
+                let batch_pool = BoundedWorkerPool::new(parallel_width, "aer-batch-worker");
+                type BatchResultSlot = Option<(Value, bool)>;
+                let ordered: Arc<Mutex<Vec<BatchResultSlot>>> =
+                    Arc::new(Mutex::new((0..count).map(|_| None).collect()));
 
-                for (index, handle) in handles {
-                    match handle.join() {
-                        Ok((mut res, is_err)) => {
-                            if let Some(map) = res.as_object_mut() {
-                                map.insert("index".into(), json!(index));
-                            }
-                            if is_err {
-                                any_error = true;
-                            }
-                            results.push(res);
+                for (index, mut cmd) in batch.commands.into_iter().enumerate() {
+                    cmd.max_output_bytes = Some(
+                        cmd.max_output_bytes
+                            .map_or(per_cmd_cap, |v| v.min(per_cmd_cap)),
+                    );
+                    let s = Arc::clone(state);
+                    let t = token.clone();
+                    let out_vec = Arc::clone(&ordered);
+                    let _ = batch_pool.submit(Box::new(move || {
+                        let (mut res, _, is_err) = if t.is_cancelled() {
+                            (
+                                json!({
+                                    "ok": false,
+                                    "skipped": true,
+                                    "reason": "cancelled"
+                                }),
+                                String::new(),
+                                true,
+                            )
+                        } else {
+                            run_one_tool_exec(&s, cmd, &t)
+                        };
+                        if let Some(map) = res.as_object_mut() {
+                            map.insert("index".into(), json!(index));
                         }
-                        Err(_) => {
-                            any_error = true;
-                            results.push(json!({
-                                "index": index,
-                                "ok": false,
-                                "error": {
-                                    "category": "backend_unavailable",
-                                    "message": "batch worker panicked"
+                        if let Ok(mut guard) = out_vec.lock() {
+                            guard[index] = Some((res, is_err));
+                        }
+                    }));
+                }
+                batch_pool.shutdown();
+
+                if let Ok(mut guard) = ordered.lock() {
+                    for (index, slot) in guard.iter_mut().enumerate() {
+                        match slot.take() {
+                            Some((res, is_err)) => {
+                                if is_err {
+                                    any_error = true;
                                 }
-                            }));
+                                results.push(res);
+                            }
+                            None => {
+                                any_error = true;
+                                results.push(json!({
+                                    "index": index,
+                                    "ok": false,
+                                    "error": {
+                                        "category": "backend_unavailable",
+                                        "message": "batch worker did not complete"
+                                    }
+                                }));
+                            }
                         }
                     }
                 }
             }
 
+            state.telemetry.record_strategy(
+                ExecutionStrategy::AuthorizedBatch,
+                batch_started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+            );
+            let summary = format!(
+                "batch mode={} count={} ok={} stopped_early={}",
+                batch.mode,
+                results.len(),
+                !any_error,
+                stopped_early
+            );
             let structured = json!({
                 "ok": !any_error,
                 "mode": batch.mode,
                 "stopped_early": stopped_early,
                 "results": results,
             });
-            Ok(wrap_tool_result(structured, any_error, supports_structured))
+            Ok(wrap_tool_result(
+                structured,
+                summary,
+                any_error,
+                supports_structured,
+            ))
         }
         other => Err((JSONRPC_INVALID_PARAMS, format!("unknown tool `{other}`"))),
     }
 }
 
+fn dispatch_native_tool(
+    state: &Arc<McpRuntimeState>,
+    arguments: Value,
+    token: &CancellationToken,
+    supports_structured: bool,
+) -> Result<Value, (i64, String)> {
+    let Some(obj) = arguments.as_object() else {
+        return Err((
+            JSONRPC_INVALID_PARAMS,
+            "`aer_native` requires a JSON object argument".into(),
+        ));
+    };
+    let Some(op_name) = obj.get("op").and_then(Value::as_str) else {
+        return Err((JSONRPC_INVALID_PARAMS, "`aer_native` requires `op`".into()));
+    };
+
+    // Handle retained raw-output retrieval (`query_output`).
+    if op_name == "query_output" {
+        let output_ref = obj
+            .get("output_ref")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                (
+                    JSONRPC_INVALID_PARAMS,
+                    "`query_output` requires `output_ref`".into(),
+                )
+            })?;
+        let stream = obj
+            .get("stream")
+            .and_then(Value::as_str)
+            .unwrap_or("stdout");
+        let start_line = obj
+            .get("start_line")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize);
+        let end_line = obj
+            .get("end_line")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize);
+        let pattern = obj.get("pattern").and_then(Value::as_str);
+        let max_bytes = obj
+            .get("max_output_bytes")
+            .and_then(Value::as_u64)
+            .map_or(64 * 1024, |v| (v as usize).clamp(1, 1024 * 1024));
+
+        return match state
+            .retention
+            .query(output_ref, stream, start_line, end_line, pattern, max_bytes)
+        {
+            Ok(res) => {
+                let summary = format!(
+                    "query_output {} lines {}-{} ({} returned)",
+                    res.output_ref, res.start_line, res.end_line, res.returned_lines
+                );
+                let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({ "ok": false }));
+                Ok(wrap_tool_result(val, summary, false, supports_structured))
+            }
+            Err(msg) => {
+                let val = json!({
+                    "ok": false,
+                    "error": {
+                        "category": "invalid_request",
+                        "message": msg,
+                    }
+                });
+                Ok(wrap_tool_result(val, msg, true, supports_structured))
+            }
+        };
+    }
+
+    if !native_ops_enabled() {
+        let val = json!({
+            "ok": false,
+            "error": {
+                "category": "backend_unavailable",
+                "message": "native operations are disabled via AER_DISABLE_NATIVE_OPS=1"
+            }
+        });
+        return Ok(wrap_tool_result(
+            val,
+            "native_ops_disabled".into(),
+            true,
+            supports_structured,
+        ));
+    }
+
+    let fresh = obj.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+    let timeout_ms = obj
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(crate::native_ops::DEFAULT_NATIVE_TIMEOUT_MS);
+    let max_output_bytes = obj
+        .get("max_output_bytes")
+        .and_then(Value::as_u64)
+        .map_or(crate::native_ops::DEFAULT_NATIVE_MAX_OUTPUT_BYTES, |v| {
+            v as usize
+        });
+
+    // Strip transport-level fields before deserializing the typed NativeOp.
+    let mut op_obj = obj.clone();
+    op_obj.remove("fresh");
+    op_obj.remove("timeout_ms");
+    op_obj.remove("max_output_bytes");
+    op_obj.remove("output_ref");
+    op_obj.remove("stream");
+
+    let op: NativeOp = serde_json::from_value(Value::Object(op_obj)).map_err(|err| {
+        (
+            JSONRPC_INVALID_PARAMS,
+            format!("invalid `aer_native` parameters for `{op_name}`: {err}"),
+        )
+    })?;
+
+    let (guard, config_digest) = match state.session.native_context() {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            let msg = err.message.clone();
+            let val = json!({
+                "ok": false,
+                "error": {
+                    "category": crate::error::category_name(err.category),
+                    "message": err.message,
+                    "hint": err.hint,
+                }
+            });
+            return Ok(wrap_tool_result(val, msg, true, supports_structured));
+        }
+    };
+    let opts = NativeExecOptions {
+        timeout_ms,
+        max_output_bytes,
+        fresh,
+        config_digest: config_digest.to_string(),
+    };
+
+    match execute_native_op(&op, &guard, Some(&state.cache), &opts, token) {
+        Ok(receipt) => {
+            state
+                .telemetry
+                .record_strategy(receipt.decision.strategy, receipt.elapsed_us);
+            let summary = format!(
+                "native {} ok={} cache={:?} elapsed={}us files={}",
+                receipt.op,
+                receipt.ok,
+                receipt.decision.cache_status,
+                receipt.elapsed_us,
+                receipt.files_scanned
+            );
+            let is_err = !receipt.ok && receipt.op != "search_text";
+            let val = serde_json::to_value(&receipt).unwrap_or_else(|_| json!({ "ok": false }));
+            Ok(wrap_tool_result(val, summary, is_err, supports_structured))
+        }
+        Err(err) => {
+            let msg = err.message.clone();
+            let val = json!({
+                "ok": false,
+                "error": {
+                    "category": crate::error::category_name(err.category),
+                    "message": err.message,
+                    "hint": err.hint,
+                }
+            });
+            Ok(wrap_tool_result(val, msg, true, supports_structured))
+        }
+    }
+}
+
 fn run_one_tool_exec(
-    session: &WarmSession,
+    state: &McpRuntimeState,
     args: ExecuteToolArgs,
     token: &CancellationToken,
-) -> (Value, bool) {
+) -> (Value, String, bool) {
     let include_base64 = args.include_base64;
+    let output_mode = args
+        .output_mode
+        .as_deref()
+        .and_then(OutputMode::parse)
+        .unwrap_or_else(default_output_mode_from_env);
+    let prog_name = args.program.clone();
+    let prog_args = args.args.clone();
     let exec_req = SessionExecRequest {
         program: args.program,
         args: args.args,
@@ -826,22 +1309,40 @@ fn run_one_tool_exec(
         isolation: None,
         network: None,
     };
-    match session.execute(exec_req, token) {
+    match state.session.execute(exec_req, token) {
         Ok(sr) => {
             let ok = sr.receipt.outcome().exited_zero();
-            (format_session_receipt(&sr, include_base64), !ok)
+            let decision = plan_process_decision(sr.warm_backend_hit);
+            state.telemetry.record_strategy(
+                decision.strategy,
+                sr.receipt.elapsed().as_micros().min(u64::MAX as u128) as u64,
+            );
+            let (payload, summary) = format_session_receipt(
+                &sr,
+                &prog_name,
+                &prog_args,
+                include_base64,
+                output_mode,
+                &state.retention,
+                &state.telemetry,
+            );
+            (payload, summary, !ok)
         }
-        Err(err) => (
-            json!({
-                "ok": false,
-                "error": {
-                    "category": crate::error::category_name(err.category),
-                    "message": err.message,
-                    "hint": err.hint,
-                }
-            }),
-            true,
-        ),
+        Err(err) => {
+            let summary = format!("error: {}", err.message);
+            (
+                json!({
+                    "ok": false,
+                    "error": {
+                        "category": crate::error::category_name(err.category),
+                        "message": err.message,
+                        "hint": err.hint,
+                    }
+                }),
+                summary,
+                true,
+            )
+        }
     }
 }
 
@@ -874,9 +1375,21 @@ fn encode_stream(bytes: &[u8], total_bytes: u64, include_base64: bool) -> Compac
     }
 }
 
-/// Compact, lossless, non-duplicated tool output payload.
-fn format_session_receipt(sr: &SessionReceipt, include_base64: bool) -> Value {
+/// Compact, lossless (or explicitly digested), non-duplicated tool output payload.
+fn format_session_receipt(
+    sr: &SessionReceipt,
+    program: &str,
+    args: &[String],
+    include_base64: bool,
+    output_mode: OutputMode,
+    retention: &OutputRetentionStore,
+    telemetry: &LocalTelemetry,
+) -> (Value, String) {
     let r = &sr.receipt;
+    let exit_code_opt = match r.outcome() {
+        Outcome::Terminated(Termination::Exited(ExitReason::Code(code))) => Some(code),
+        _ => None,
+    };
     let outcome = match r.outcome() {
         Outcome::Terminated(Termination::Exited(ExitReason::Code(code))) => json!({
             "kind": "exited",
@@ -910,20 +1423,58 @@ fn format_session_receipt(sr: &SessionReceipt, include_base64: bool) -> Value {
         }),
     };
 
-    let output = match r.output() {
-        Output::Unavailable => json!({ "available": false }),
+    let (output, summary_bytes) = match r.output() {
+        Output::Unavailable => (json!({ "available": false }), 0usize),
         Output::Captured(cap) => {
-            let stdout = encode_stream(cap.stdout(), cap.stdout_total_bytes(), include_base64);
-            let stderr = encode_stream(cap.stderr(), cap.stderr_total_bytes(), include_base64);
-            json!({
-                "available": true,
-                "streams_complete": cap.streams_complete(),
-                "truncated": cap.truncated(),
-                "is_lossless": cap.is_lossless(),
-                "discarded_bytes": cap.discarded_bytes(),
-                "stdout": stdout,
-                "stderr": stderr,
-            })
+            let raw_len = cap.stdout().len() + cap.stderr().len();
+            if output_mode == OutputMode::Exact {
+                telemetry.record_output_bytes(raw_len, raw_len);
+                let stdout = encode_stream(cap.stdout(), cap.stdout_total_bytes(), include_base64);
+                let stderr = encode_stream(cap.stderr(), cap.stderr_total_bytes(), include_base64);
+                (
+                    json!({
+                        "available": true,
+                        "mode": "exact",
+                        "streams_complete": cap.streams_complete(),
+                        "truncated": cap.truncated(),
+                        "is_lossless": cap.is_lossless(),
+                        "discarded_bytes": cap.discarded_bytes(),
+                        "stdout": stdout,
+                        "stderr": stderr,
+                    }),
+                    raw_len,
+                )
+            } else {
+                let processed = process_output(
+                    program,
+                    args,
+                    cap.stdout(),
+                    cap.stderr(),
+                    exit_code_opt,
+                    output_mode,
+                    Some(retention),
+                );
+                telemetry.record_output_bytes(processed.raw_bytes, processed.emitted_bytes);
+                let emitted = processed.emitted_bytes;
+                (
+                    json!({
+                        "available": true,
+                        "mode": processed.mode.as_str(),
+                        "transformation": processed.transformation,
+                        "is_lossy": processed.is_lossy,
+                        "extractor": processed.extractor,
+                        "streams_complete": cap.streams_complete(),
+                        "truncated": cap.truncated(),
+                        "raw_bytes": processed.raw_bytes,
+                        "emitted_bytes": processed.emitted_bytes,
+                        "saved_bytes": processed.saved_bytes,
+                        "output_ref": processed.output_ref,
+                        "diagnostics": processed.diagnostics,
+                        "text": processed.text,
+                    }),
+                    emitted,
+                )
+            }
         }
     };
 
@@ -945,7 +1496,18 @@ fn format_session_receipt(sr: &SessionReceipt, include_base64: bool) -> Value {
         }),
     };
 
-    json!({
+    let elapsed_ms = r.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let summary = format!(
+        "ok={} program={} exit={:?} cleanup={} elapsed={}ms bytes={}",
+        r.outcome().exited_zero(),
+        program,
+        exit_code_opt,
+        cleanup,
+        elapsed_ms,
+        summary_bytes
+    );
+
+    let payload = json!({
         "ok": r.outcome().exited_zero(),
         "session_id": sr.session_id,
         "operation_id": sr.session_operation_id,
@@ -953,7 +1515,7 @@ fn format_session_receipt(sr: &SessionReceipt, include_base64: bool) -> Value {
         "backend_id": r.backend_id(),
         "outcome": outcome,
         "cleanup": cleanup,
-        "elapsed_ms": r.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        "elapsed_ms": elapsed_ms,
         "output": output,
         "resources": {
             "observed": observed,
@@ -968,18 +1530,30 @@ fn format_session_receipt(sr: &SessionReceipt, include_base64: bool) -> Value {
                 Network::Inherit => "inherit",
             }
         }
-    })
+    });
+    (payload, summary)
 }
 
-fn wrap_tool_result(structured: Value, is_error: bool, supports_structured: bool) -> Value {
-    let compact_text = serde_json::to_string(&structured).unwrap_or_else(|_| "{}".into());
+/// Emit non-duplicated MCP tool results:
+/// - On MCP >= `2025-06-18`: `structuredContent` holds the full structured result
+///   and `content[0].text` carries only a concise single-line summary (eliminating
+///   2x JSON/output duplication on the wire and in model context).
+/// - On older MCP revisions (`2024-11-05`, `2025-03-26`): `content[0].text` carries
+///   the compact serialized JSON payload.
+fn wrap_tool_result(
+    structured: Value,
+    summary_text: String,
+    is_error: bool,
+    supports_structured: bool,
+) -> Value {
     if supports_structured {
         json!({
-            "content": [{ "type": "text", "text": compact_text }],
+            "content": [{ "type": "text", "text": summary_text }],
             "structuredContent": structured,
             "isError": is_error,
         })
     } else {
+        let compact_text = serde_json::to_string(&structured).unwrap_or_else(|_| "{}".into());
         json!({
             "content": [{ "type": "text", "text": compact_text }],
             "isError": is_error,

@@ -1,0 +1,101 @@
+{
+  "benchmark": "sill_argv_conformance_and_latency",
+  "sill_version": "sill 0.6.4 (brush 0.4.0, git:1a55a15-modified)",
+  "total_cases": 10,
+  "semantic_correctness": {
+    "sill_0_6_4": "10/10",
+    "aer_phase3b": "10/10",
+    "aer_phase4a": "10/10"
+  },
+  "latency_ms": {
+    "sill_0_6_4_cli": {
+      "n": 10,
+      "min_ms": 155.298,
+      "median_ms": 162.952,
+      "p95_ms": 214.353,
+      "p99_ms": 214.353,
+      "max_ms": 214.353,
+      "mean_ms": 167.641
+    },
+    "aer_phase3b_mcp": {
+      "n": 10,
+      "min_ms": 42.905,
+      "median_ms": 44.944,
+      "p95_ms": 50.623,
+      "p99_ms": 50.623,
+      "max_ms": 50.623,
+      "mean_ms": 45.402
+    },
+    "aer_phase4a_mcp": {
+      "n": 10,
+      "min_ms": 42.964,
+      "median_ms": 47.61,
+      "p95_ms": 54.566,
+      "p99_ms": 54.566,
+      "max_ms": 54.566,
+      "mean_ms": 47.942
+    }
+  },
+  "cases": [
+    {
+      "case": "simple",
+      "sill_ok": true,
+      "aer3b_ok": true,
+      "aer4a_ok": true
+    },
+    {
+      "case": "empty_arg",
+      "sill_ok": true,
+      "aer3b_ok": true,
+      "aer4a_ok": true
+    },
+    {
+      "case": "spaces",
+      "sill_ok": true,
+      "aer3b_ok": true,
+      "aer4a_ok": true
+    },
+    {
+      "case": "quotes",
+      "sill_ok": true,
+      "aer3b_ok": true,
+      "aer4a_ok": true
+    },
+    {
+      "case": "backslashes",
+      "sill_ok": true,
+      "aer3b_ok": true,
+      "aer4a_ok": true
+    },
+    {
+      "case": "shell_metachars",
+      "sill_ok": true,
+      "aer3b_ok": true,
+      "aer4a_ok": true
+    },
+    {
+      "case": "globs",
+      "sill_ok": true,
+      "aer3b_ok": true,
+      "aer4a_ok": true
+    },
+    {
+      "case": "unix_routes",
+      "sill_ok": true,
+      "aer3b_ok": true,
+      "aer4a_ok": true
+    },
+    {
+      "case": "unicode_cjk_emoji",
+      "sill_ok": true,
+      "aer3b_ok": true,
+      "aer4a_ok": true
+    },
+    {
+      "case": "leading_dashes",
+      "sill_ok": true,
+      "aer3b_ok": true,
+      "aer4a_ok": true
+    }
+  ]
+}
