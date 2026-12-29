@@ -28,7 +28,8 @@ use windows_sys::Win32::{
             CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
-            JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+            IsProcessInJob, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject, SetInformationJobObject,
             TerminateJobObject,
         },
         Memory::{GetProcessHeap, HeapAlloc, HeapFree},
@@ -36,7 +37,8 @@ use windows_sys::Win32::{
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+            GetProcessId, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
             PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
             ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
             WaitForSingleObject,
@@ -49,6 +51,16 @@ use crate::{JobLimits, WindowsBackend};
 const POLL: Duration = Duration::from_millis(2);
 const CLEANUP_GRACE: Duration = Duration::from_secs(2);
 const CHUNK: usize = 16 * 1024;
+// Matches the validated maximum active-process quota. A larger or
+// incomplete native list is an evidence failure, never truncated.
+const MAX_JOB_MEMBERS: usize = 1024;
+
+#[repr(C)]
+struct JobProcessList {
+    assigned: u32,
+    listed: u32,
+    pids: [usize; MAX_JOB_MEMBERS],
+}
 
 fn raw(handle: &OwnedHandle) -> HANDLE {
     handle.as_raw_handle()
@@ -400,8 +412,78 @@ impl Child {
         }
     }
 
+    /// Retain handles to the live member snapshot before terminating it.
+    /// A PID-list entry alone is not a lifetime witness; verify that an
+    /// opened handle is actually associated with this job. Do not send
+    /// termination signals using enumerated PIDs.
+    fn member_handles(&self) -> io::Result<Vec<OwnedHandle>> {
+        let mut list = JobProcessList {
+            assigned: 0,
+            listed: 0,
+            pids: [0; MAX_JOB_MEMBERS],
+        };
+        // SAFETY: repr(C) buffer has the documented two DWORD header
+        // fields followed by pointer-sized process IDs.
+        if unsafe {
+            QueryInformationJobObject(
+                raw(&self.job),
+                JobObjectBasicProcessIdList,
+                (&mut list as *mut JobProcessList).cast(),
+                size_of::<JobProcessList>() as u32,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let count = list.listed as usize;
+        if count > MAX_JOB_MEMBERS || list.assigned != list.listed {
+            return Err(io::Error::other("incomplete job member snapshot"));
+        }
+        // SAFETY: root handle is owned throughout cleanup.
+        let root_pid = unsafe { GetProcessId(raw(&self.process)) };
+        if root_pid == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut handles = Vec::with_capacity(count);
+        for &pid in &list.pids[..count] {
+            let pid = u32::try_from(pid).map_err(io::Error::other)?;
+            if pid == root_pid {
+                continue;
+            }
+            if pid == 0 {
+                return Err(io::Error::other("invalid job member PID"));
+            }
+            // SAFETY: read/query and synchronize access only; PID comes
+            // from the bounded snapshot of the owned job.
+            let handle = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                    0,
+                    pid,
+                )
+            };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: OpenProcess returned a fresh owned handle.
+            let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+            let mut in_job = 0;
+            // SAFETY: both handles remain live and the BOOL slot is writable.
+            if unsafe { IsProcessInJob(raw(&handle), raw(&self.job), &mut in_job) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if in_job == 0 {
+                return Err(io::Error::other("job member identity could not be verified"));
+            }
+            handles.push(handle);
+        }
+        Ok(handles)
+    }
+
     fn cleanup(&mut self, capture: &mut CaptureBuffer) -> Cleanup {
         let until = Instant::now() + CLEANUP_GRACE;
+        let members = self.member_handles();
         if !matches!(self.empty_job(), Ok(true)) {
             // SAFETY: terminate only processes assigned to our unnamed job.
             // KILL_ON_JOB_CLOSE remains the last-resort RAII guard.
@@ -411,11 +493,17 @@ impl Child {
             let progressed = self.drain(capture);
             let empty = matches!(self.empty_job(), Ok(true));
             let exited = matches!(self.poll_exit(), Ok(Some(_)));
-            if empty && exited && self.streams_done() {
+            let observed_members_exited = members.as_ref().is_ok_and(|handles| {
+                handles.iter().all(|handle| {
+                    // SAFETY: retained live handle, nonblocking wait.
+                    unsafe { WaitForSingleObject(raw(handle), 0) == WAIT_OBJECT_0 }
+                })
+            });
+            if empty && exited && observed_members_exited && self.streams_done() {
                 return Cleanup::Confirmed;
             }
             if Instant::now() >= until {
-                return if empty && exited {
+                return if empty && exited && observed_members_exited {
                     Cleanup::Confirmed
                 } else {
                     Cleanup::Unconfirmed

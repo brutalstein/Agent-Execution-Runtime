@@ -44,7 +44,7 @@ groups require explicit cleanup. Kernel errors remain visible.
 The Ubuntu CI step starts a transient systemd service with Delegate,
 DelegateSubgroup=supervisor, a finite runtime and the ordinary runner
 user. It enables controllers only within that fresh delegated subtree.
-The probe is not executed as root. Failure to obtain delegation, a
+The probe is not executed as root. systemd-run uses --expand-environment=no so the service manager passes the shell program literally. Failure to obtain delegation, a
 controller, or a required file fails CI rather than skipping checks.
 
 Real probes:

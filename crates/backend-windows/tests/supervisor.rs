@@ -320,7 +320,7 @@ fn root_and_descendant_are_independently_observed_terminated() {
         System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     };
 
-    for cancel in [false, true] {
+    for cancel in [false, true].into_iter().cycle().take(8) {
         let workspace = Workspace::new();
         let path = workspace.0.clone();
         let token = CancellationToken::default();
@@ -381,7 +381,8 @@ fn root_and_descendant_are_independently_observed_terminated() {
             // zero-duration wait requires no extra cleanup grace.
             assert_eq!(
                 unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) },
-                WAIT_OBJECT_0
+                WAIT_OBJECT_0,
+                "independently observed member still unsignaled after return; cancel={cancel}"
             );
         }
     }

@@ -7,7 +7,7 @@ cargo build --locked -p aer-linux-resources --features kernel-probe --bin aer-cg
 probe="$(realpath target/debug/aer-cgroup-probe)"
 test -x "$probe"
 unit="aer-cgroup-probe-${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}.service"
-sudo systemd-run --wait --pipe --collect --service-type=exec \
+sudo systemd-run --expand-environment=no --wait --pipe --collect --service-type=exec \
   --unit="$unit" \
   --property="User=$(id -un)" \
   --property="Delegate=cpu memory pids" \

@@ -76,3 +76,7 @@ step. See docs/linux-resources.md.
 - Use paired repeated benchmark runs with accuracy gates, warm/cold separation and recorded raw data. Do not claim total API savings from output byte reduction alone.
 - Require evidence for each declared backend capability. A missing result is unknown, not pass.
 - Update pinned toolchain/dependencies through reviewed changes. An initial lockfile must be checked with cargo --locked.
+
+## CI regressions from run 52457037511
+
+The Linux delegated service needs --expand-environment=no so systemd does not rewrite the Bash command's dollar expressions (notably the shell PID). Keep the actual kernel probes mandatory. On Windows, retain and wait on the verified member snapshot before reporting cleanup; the independent zero-wait test remains strict and repeats both paths. See docs/windows-supervisor.md. Do not treat a successful retry alone as a fix for a race.
