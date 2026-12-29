@@ -3394,9 +3394,21 @@ mod tests {
         assert_eq!(r1.decision.cache_status, CacheStatus::Miss);
         assert_eq!(r1.data["total_matching_lines"], 3);
 
-        let r2 = execute_native_op(&search_op, &guard, Some(&cache), &opts, &token).unwrap();
-        assert_eq!(r2.decision.cache_status, CacheStatus::Hit);
+        // On macOS FSEvents, delayed events from the initial fixture writes above
+        // can arrive right as the workspace watcher attaches, causing AER's
+        // fail-closed generation barrier to reject the first cache commit/lookup.
+        // Once those initial fixture events drain, a repeated query must hit.
+        let mut r2 = execute_native_op(&search_op, &guard, Some(&cache), &opts, &token).unwrap();
         assert_eq!(r2.data["total_matching_lines"], 3);
+        for _ in 0..8 {
+            if r2.decision.cache_status == CacheStatus::Hit {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            r2 = execute_native_op(&search_op, &guard, Some(&cache), &opts, &token).unwrap();
+            assert_eq!(r2.data["total_matching_lines"], 3);
+        }
+        assert_eq!(r2.decision.cache_status, CacheStatus::Hit);
 
         // Log query top IPs for status=500.
         let log_op = NativeOp::LogQuery {
