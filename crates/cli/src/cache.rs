@@ -1148,6 +1148,29 @@ impl AdaptiveCache {
             .map(|(v, _)| v)
     }
 
+    /// Re-verify a committed entry's OS file/dep stamps without bumping hit counters.
+    fn entry_stamps_still_valid(&self, key: &CacheKey) -> bool {
+        let shard_idx = key.shard_index();
+        let Ok(guard) = self.shards[shard_idx].read() else {
+            return false;
+        };
+        let Some(entry) = guard.entries.get(key) else {
+            return false;
+        };
+        if entry.inserted_at.elapsed() > MAX_WATCHED_ENTRY_TTL {
+            return false;
+        }
+        let file_ok = match &entry.file_check {
+            Some((path, expected)) => expected.matches_current(path),
+            None => true,
+        };
+        file_ok
+            && entry
+                .dep_checks
+                .iter()
+                .all(|(p, expected)| FileStamp::matches_optional(expected, p))
+    }
+
     /// Backward-compatible wrapper around [`Self::get_or_compute_controlled`].
     pub fn get_or_compute<F, E>(
         &self,
@@ -1279,21 +1302,17 @@ impl AdaptiveCache {
                     safe_to_commit,
                     generation_at_finish,
                 } if *safe_to_commit
-                    && (!ws_healthy_at_join || ws_gen_now == *generation_at_finish)
                     && (consistency != CacheConsistencyMode::Strict
-                        || *guarantee == CacheGuarantee::StrictlyValidated)
-                    && (ws_gen_now == ws_gen_at_join
-                        || (*generation_at_finish == ws_gen_now && ws_gen_at_join == 0)) =>
+                        || *guarantee == CacheGuarantee::StrictlyValidated) =>
                 {
-                    // Re-verify single-file stamp before delivering coalesced result.
-                    let file_still_ok = match file_check_path {
-                        Some(p) => {
-                            self.get_with_mode(&key, consistency).is_some()
-                                || FileStamp::of(p).is_some()
-                        }
-                        None => true,
+                    let still_valid = if *guarantee == CacheGuarantee::StrictlyValidated {
+                        self.entry_stamps_still_valid(&key)
+                    } else {
+                        (!ws_healthy_at_join || ws_gen_now == *generation_at_finish)
+                            && (ws_gen_now == ws_gen_at_join
+                                || (*generation_at_finish == ws_gen_now && ws_gen_at_join == 0))
                     };
-                    if file_still_ok {
+                    if still_valid {
                         self.coalesced_hits.fetch_add(1, Ordering::Relaxed);
                         return Ok((Arc::clone(value), CacheStatus::CoalescedHit, *guarantee));
                     }
@@ -1667,17 +1686,23 @@ mod tests {
     #[test]
     fn singleflight_coalesces_concurrent_identical_queries() {
         let ws = temp_ws("singleflight");
+        let target = ws.join("target.txt");
+        fs::write(&target, "alpha\n").unwrap();
         let cache = Arc::new(AdaptiveCache::new(1024 * 1024));
-        let key = CacheKey::new(ws.clone(), "search", "pattern=foo", "cfg1");
+        let key = CacheKey::new(ws.clone(), "read_file", "target.txt", "cfg1");
         let executions = Arc::new(AtomicUsize::new(0));
+        let start_barrier = Arc::new(Barrier::new(8));
 
         let mut handles = Vec::new();
         for _ in 0..8 {
             let c = Arc::clone(&cache);
             let k = key.clone();
             let ex = Arc::clone(&executions);
+            let f = target.clone();
+            let sb = Arc::clone(&start_barrier);
             handles.push(std::thread::spawn(move || {
-                c.get_or_compute::<_, String>(k, false, None, &[], || {
+                sb.wait();
+                c.get_or_compute::<_, String>(k, false, Some(f.as_path()), &[], || {
                     ex.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(Duration::from_millis(40));
                     Ok(b"computed-result".to_vec())
