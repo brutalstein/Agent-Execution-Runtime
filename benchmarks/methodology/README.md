@@ -69,3 +69,15 @@ This specification is frozen **prior** to Phase 4a production optimizations. All
 - **Process execution**: Preserve or improve Phase 3b warm/MCP process latency (`~6-7 ms` on minimal native process) while adding O(1) warm authorized-cwd support.
 - **Context efficiency**: >= 50% reduction in MCP wire overhead for `2025-06-18`+ responses (eliminating JSON duplication), plus >= 60% reduction on verbose test/build/log outputs in explicit `digest` mode with 100% failure-evidence recall and retained raw output recovery.
 - **Concurrency**: Higher throughput across 4/8/16 concurrent sessions with fair bounded queuing and sub-50ms cancellation responsiveness.
+
+---
+
+## 6. Phase 4b Frozen Protocol Addendum (`phase4b-protocol.json`)
+
+Phase 4b freezes stricter evaluation rules in `benchmarks/methodology/phase4b-protocol.json` prior to final evaluation:
+- **Clean official competitor binaries**: Fastsh `v2.0.3`, RTK `v1.4.0` (upgraded from `0.43.0`), unmodified Sill `v0.6.4`, ripgrep `16.0.0`, and fd `10.5.2`, plus frozen AER Phase 3b (`e7561158`) and AER Phase 4a (`37421711`).
+- **Explicit 5-tier comparison taxonomy**: `exact_semantic_parity`, `equivalent_task_outcome`, `feature_specific`, `non_equivalent_informational`, and `unsupported`.
+- **True-cold separation**: Fastsh's persisted disk trigram index (`%LOCALAPPDATA%\fastsh\cache\idx\*.fidx`) is explicitly cleared before true-cold runs and measured separately as `feature_specific` disk-warm.
+- **Equal sample counts & full statistical reporting**: Median, p95, p99, mean, stdev, IQR, 95% CI, raw timing preservation, and Win32 Peak RSS / CPU / Handle Count telemetry.
+- **Genuine isolated Antigravity multi-arm experiments**: `benchmarks/agent_tasks/run_real_antigravity_pilot.py` runs fresh isolated `agy --no-server` sessions with project-local `.agents/mcp_config.json`, recording provider-reported input/output/cache-read/total tokens, actual tool selection, natural vs. guided coverage, and machine-checkable ground-truth scoring.
+- **Automated report generation**: `benchmarks/harness/generate_report.py` renders `benchmarks/results/REPORT.md` directly from machine-readable JSON files.
