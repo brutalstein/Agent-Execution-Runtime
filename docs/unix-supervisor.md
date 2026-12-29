@@ -20,3 +20,22 @@ Run locked all-feature tests on native Linux and macOS, preserving Windows matri
 - https://man7.org/linux/man-pages/man2/waitid.2.html
 - https://man7.org/linux/man-pages/man2/setsid.2.html
 - https://man7.org/linux/man-pages/man2/kill.2.html
+
+## Darwin cleanup regression
+
+PR #5's first full macOS run failed five ordinary-exit tests with
+CleanupUnconfirmed, while Linux and both Windows architectures passed.
+XNU's killpg1 may return EPERM when a group exists but all members are
+exiting or unreaped. Do not treat EPERM as a general success or absent
+group. On macOS only, after observing the owned root exit with WNOWAIT,
+allow the cleanup checks to proceed. Reap the root and independently
+require ESRCH from the final group probe; a live or inaccessible group
+still cannot be confirmed. No signal is sent after root reaping.
+
+Regression tests exercise the native unreaped group and actual exit
+status, reject ordinary permission denial in the pure classifier, and
+repeat 32 normal short executions on one backend without quarantine.
+The original five tests remain strict and unchanged.
+
+- Failure: https://github.com/brutalstein/Agent-Execution-Runtime/actions/runs/52453291935
+- XNU: https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/kern/kern_sig.c#L1703-L1719

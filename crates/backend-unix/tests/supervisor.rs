@@ -297,3 +297,21 @@ fn invalid_native_image_is_rejected_without_shell_fallback() {
     );
     assert!(!workspace.0.join("unexpected").exists());
 }
+
+#[test]
+fn repeated_short_exits_preserve_status_and_backend_reusability() {
+    let workspace = Workspace::new();
+    let mut runtime = Runtime::new(backend(&workspace), policy());
+    let token = CancellationToken::default();
+    for i in 0..32 {
+        let result = runtime.execute(request(&["exit"], 1000, 64), &token).unwrap();
+        assert_eq!(
+            result.outcome(),
+            Outcome::Terminated(Termination::Exited(ExitReason::Code(7))),
+            "iteration {i}: {result:?}"
+        );
+        assert!(capture(&result).is_lossless());
+        assert_eq!(capture(&result).stdout(), [0, 255, 10]);
+        assert_eq!(capture(&result).stderr(), [254, 0, 13]);
+    }
+}

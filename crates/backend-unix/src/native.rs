@@ -212,14 +212,24 @@ impl Root {
 
     fn signal_group(&self) -> io::Result<()> {
         // Refuse to signal when root wait ownership cannot be established.
-        self.exited_without_reaping()?;
+        let root_exited = self.exited_without_reaping()?;
         // SAFETY: root is exclusively waitable, hence its PID cannot be
         // recycled; positive group ID refers to the session we created.
         if unsafe { libc::killpg(self.pid, libc::SIGKILL) } == 0 {
             return Ok(());
         }
         let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
+        let errno = error.raw_os_error();
+        // Darwin may return EPERM for an existing group containing only
+        // exiting/zombie processes. It is not evidence of successful
+        // signaling. Permit the cleanup verification to continue only
+        // when the owned root has been observed exited, including a race
+        // in which it exited between the initial waitid and killpg.
+        let root_exited = root_exited
+            || (cfg!(target_os = "macos")
+                && errno == Some(libc::EPERM)
+                && self.exited_without_reaping()?);
+        if group_error_allows_verification(errno, root_exited) {
             Ok(())
         } else {
             Err(error)
@@ -244,6 +254,14 @@ impl Root {
         let result = unsafe { libc::killpg(self.pid, 0) };
         result == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
+}
+
+/// Permission denial never establishes cleanup. On Darwin an exited
+/// root can legitimately produce EPERM before reaping. Even in that case
+/// the caller must observe root status and ESRCH after reaping.
+fn group_error_allows_verification(errno: Option<i32>, root_exited: bool) -> bool {
+    errno == Some(libc::ESRCH)
+        || (cfg!(target_os = "macos") && root_exited && errno == Some(libc::EPERM))
 }
 
 impl Drop for Root {
@@ -344,7 +362,7 @@ pub(crate) fn execute(
         }
     };
 
-    let signaled = root.signal_group().is_ok();
+    let may_verify_cleanup = root.signal_group().is_ok();
     let until = Instant::now() + GRACE;
     let mut status = None;
     let mut absent = false;
@@ -372,7 +390,8 @@ pub(crate) fn execute(
         }
     }
     let output = Output::Captured(capture.finish(stdout.eof && stderr.eof));
-    let confirmed = signaled && absent && status.is_some();
+    // EPERM on Darwin never bypasses either of these independent checks.
+    let confirmed = may_verify_cleanup && absent && status.is_some();
     let termination = match (intent, status) {
         (Intent::ExitObserved, Some(status)) => Some(Termination::Exited(reason(status))),
         (Intent::Stop(termination), _) => Some(termination),
@@ -391,4 +410,76 @@ pub(crate) fn execute(
         None => BackendReport::Indeterminate { output },
     };
     (report, confirmed && termination.is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aer_protocol::{Limits, Request, Requirements};
+
+    #[test]
+    fn permission_denial_is_not_unconditional_success() {
+        assert!(group_error_allows_verification(Some(libc::ESRCH), false));
+        assert!(!group_error_allows_verification(Some(libc::EPERM), false));
+        assert_eq!(
+            group_error_allows_verification(Some(libc::EPERM), true),
+            cfg!(target_os = "macos")
+        );
+        assert!(!group_error_allows_verification(Some(libc::EINVAL), true));
+        assert!(!group_error_allows_verification(None, true));
+    }
+
+    #[test]
+    fn exited_unreaped_group_can_be_verified_without_losing_exit_status() {
+        let executable = std::env::current_exe().unwrap();
+        let config = UnixBackend::new(
+            "fixture".into(),
+            executable,
+            std::env::current_dir().unwrap(),
+            vec![],
+        )
+        .unwrap();
+        let request = Request {
+            program: "fixture".into(),
+            args: vec!["--list".into()],
+            requirements: Requirements::default(),
+            limits: Limits::default(),
+        }
+        .validate()
+        .unwrap();
+        let mut root = Root::new(launch(&config, &request).unwrap());
+        // --list is bounded; read the pipe before waiting so this test
+        // cannot deadlock if the harness grows a large test inventory.
+        let mut output = Vec::new();
+        root.child
+            .as_mut()
+            .unwrap()
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut output)
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while !root.exited_without_reaping().unwrap() {
+            assert!(Instant::now() < until);
+            thread::sleep(POLL);
+        }
+        // Native reproduction of the Darwin unreaped-group behavior:
+        // use signal zero to observe the owned group without mutating it.
+        // SAFETY: the exited child remains exclusively waitable.
+        let probe = unsafe { libc::killpg(root.pid, 0) };
+        let errno = if probe == -1 {
+            io::Error::last_os_error().raw_os_error()
+        } else {
+            None
+        };
+        #[cfg(target_os = "macos")]
+        assert_eq!(errno, Some(libc::EPERM), "expected Darwin zombie-only group");
+        #[cfg(target_os = "linux")]
+        assert!(probe == 0 || errno == Some(libc::ESRCH));
+        root.signal_group().unwrap();
+        let status = root.reap().unwrap().expect("observed root must be waitable");
+        assert_eq!(status.code(), Some(0));
+        assert!(root.group_absent(), "group must be absent after reaping");
+    }
 }
