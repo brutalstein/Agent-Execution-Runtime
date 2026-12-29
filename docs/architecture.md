@@ -35,3 +35,7 @@ The repository already has an MIT license. Preserve it; evaluate new dependencie
 ## ADR-0007: Separate orchestration from native supervision
 
 The runtime crate depends on protocol and owns single-dispatch orchestration, cancellation intent, local IDs, bounded byte retention and receipt normalization. Native backends remain a separate next milestone. Backend capability declarations and cleanup reports come from trusted code and require enforcement tests; this layer cannot preempt a blocked supervisor or certify an OS sandbox. Test-only subprocess fixtures validate native argument and exit behavior, not general process-tree containment. No shell, cache, or network service is introduced.
+
+## ADR-0008: Windows first, atomic containment
+
+Use a dedicated target-gated Windows backend crate and pinned windows-sys bindings. Associate the process with the Job Object at creation through the extended job list rather than racing a post-launch assignment. Permit unsafe only inside the native module. Runtime admission and backend authorization are separate; the latter is required before dispatch. The scoped first backend intentionally declines OS isolation and network-denial capabilities. Read output with bounded single-reader polling first; IOCP and additional performance changes require evidence. See docs/windows-supervisor.md.

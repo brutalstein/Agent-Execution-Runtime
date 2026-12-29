@@ -2,7 +2,7 @@
 
 An experimental, correctness-first foundation for portable and verifiable AI-agent execution.
 
-**Status: phase 1a candidate, pre-native-runtime.** This branch adds an in-process backend boundary, local receipts, cancellation intent and bounded binary output retention to phase 0's validation, admission and lifecycle rules. Native fixture tests exercise real subprocess argument/exit behavior on CI; no production backend is included. It does not execute requested commands, enforce OS isolation, provide an MCP server, optimize tokens, or claim faster performance than Fastsh or RTK. A successful plan means only that a request is structurally valid.
+**Status: Phase 1b-Windows candidate.** The in-process Windows backend executes explicitly approved native EXEs in trusted-local mode and returns bounded raw output and observed termination receipts. Its Job Object contains ordinary job-member descendants; it is not an OS security sandbox. Linux/macOS native backends, CLI execution, MCP, performance claims and stable wire transport are not implemented. Phase 1a passed cross-platform CI; verify this candidate's own CI before relying on it. A successful plan remains structural validation only.
 
 ## Design
 
@@ -24,6 +24,10 @@ Install Rust via https://rustup.rs/; the checked-in toolchain file selects Rust 
     cargo build --workspace --release --locked
 
 Doctor and plan are offline diagnostics, not an execution service. The test-fixtures feature enables a deterministic helper binary for CI; it is excluded from default release builds.
+
+## Windows native backend
+
+See [Windows supervisor design and usage](docs/windows-supervisor.md) and [Windows hardening](docs/windows-hardening.md) for the Rust API, policy boundary, dependency and native tests. The CLI remains diagnostic-only; `doctor` does not claim a general execution interface.
 
 ## Engineering record
 

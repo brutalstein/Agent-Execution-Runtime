@@ -22,6 +22,14 @@ Phase-0 tests do not verify process execution, cancellation races, sandboxing, a
 - Native fixture tests exercise literal Unicode/quoted/empty argument transport, real nonzero exit status, and separate raw stdout/stderr on each matrix OS. They intentionally use a bounded deterministic child only, not a general execution backend.
 - Neither scripted nor fixture tests prove timeout enforcement, descendant cleanup, race safety, sandboxing or runtime performance.
 
+## Phase 1b-Windows candidate
+
+The dedicated Windows crate adds native supervisor tests under all-features CI, plus authorization and policy regression checks. Non-Windows builds do not run the Windows tests. Inspect actual Windows log counts and outcomes. No release gate is satisfied merely by compilation. Test fixture subprocesses are deliberate, bounded and isolated to temporary workspaces. Native fault injection and platform expansion are remaining gates. See docs/windows-supervisor.md.
+
+## Windows hardening candidate
+
+See docs/windows-hardening.md. The native job matrix adds Windows ARM64, quota positive/negative controls, live independent process-handle termination evidence, and repeated success/failure handle-count regression. Record results for the exact candidate SHA; native ARM64 must actually execute tests. The leak test is a regression, not a comprehensive proof.
+
 ## Acceptance discipline
 
 - Reproduce failure, add a regression test, fix the root cause, then rerun relevant tests.

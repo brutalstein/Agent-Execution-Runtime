@@ -1,0 +1,33 @@
+[package]
+name = "aer-backend-windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+aer-protocol = { path = "../protocol" }
+aer-runtime = { path = "../runtime" }
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[features]
+test-fixtures = []
+
+[[bin]]
+name = "aer-windows-fixture"
+path = "tests/fixtures/child.rs"
+required-features = ["test-fixtures"]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

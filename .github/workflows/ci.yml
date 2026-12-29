@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15]
+        os: [ubuntu-24.04, windows-2025, windows-11-arm, macos-15]
     env:
       AER_TEST_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       AER_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
@@ -48,6 +48,19 @@ jobs:
             }
           }
           "Tested commit: $actual" >> $env:GITHUB_STEP_SUMMARY
+      - name: Select native Windows ARM64 toolchain
+        if: ${{ matrix.os == 'windows-11-arm' }}
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ARCH -ne 'ARM64') { throw "Expected a native ARM64 runner" }
+          rustup toolchain install 1.101.0-aarch64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup override set 1.101.0-aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = rustc --version --verbose
+          if ($LASTEXITCODE -ne 0 -or -not ($version -contains 'host: aarch64-pc-windows-msvc')) {
+            throw "Expected a native ARM64 Rust host"
+          }
       - name: Toolchain
         run: rustup show
       - name: Compiler version
@@ -62,6 +75,9 @@ jobs:
       - name: Test
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: cargo test --workspace --all-features --locked
+      - name: Native Windows supervisor
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' && runner.os == 'Windows' }}
+        run: cargo test -p aer-backend-windows --all-features --locked --test supervisor --test handle_leaks
       - name: Release build
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: cargo build --workspace --release --locked
