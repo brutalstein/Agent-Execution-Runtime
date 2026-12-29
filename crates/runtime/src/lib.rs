@@ -197,6 +197,7 @@ pub enum Rejection {
 pub enum AuthorizationError {
     ProgramNotAllowed,
     ArgumentsUnsupported,
+    BackendUnavailable,
 }
 
 /// Implementations are trusted code, not untrusted plugins. A declaration
@@ -373,6 +374,7 @@ mod tests {
         BackendCapabilities {
             direct_exec: true,
             process_tree_cleanup: true,
+            cooperative_process_group: false,
             filesystem_isolation: true,
             network_deny: true,
             max_timeout_ms: 30_000,

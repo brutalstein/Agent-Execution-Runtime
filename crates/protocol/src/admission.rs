@@ -7,7 +7,10 @@ use crate::{Isolation, Network, ValidatedRequest};
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct BackendCapabilities {
     pub direct_exec: bool,
+    /// OS-managed member containment, not a security sandbox.
     pub process_tree_cleanup: bool,
+    /// Cooperative process-group membership; descendants may leave it.
+    pub cooperative_process_group: bool,
     pub filesystem_isolation: bool,
     pub network_deny: bool,
     pub max_timeout_ms: u64,
@@ -19,6 +22,8 @@ pub struct BackendCapabilities {
 pub struct OperatorPolicy {
     pub allow_trusted_local: bool,
     pub allow_network_inherit: bool,
+    /// Explicit trusted-local acceptance of weaker process-group cleanup.
+    pub allow_cooperative_process_group: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +56,10 @@ pub fn admit(
     if !capabilities.direct_exec {
         return Err(AdmissionError::DirectExecUnsupported);
     }
-    if !capabilities.process_tree_cleanup {
+    let group_allowed = capabilities.cooperative_process_group
+        && policy.allow_cooperative_process_group
+        && requirements.isolation == Isolation::TrustedLocal;
+    if !(capabilities.process_tree_cleanup || group_allowed) {
         return Err(AdmissionError::ProcessTreeCleanupUnsupported);
     }
     if requirements.isolation == Isolation::Required && !capabilities.filesystem_isolation {
@@ -89,6 +97,7 @@ mod tests {
         BackendCapabilities {
             direct_exec: true,
             process_tree_cleanup: true,
+            cooperative_process_group: false,
             filesystem_isolation: true,
             network_deny: true,
             max_timeout_ms: 30_000,
@@ -168,6 +177,37 @@ mod tests {
     }
 
     #[test]
+    fn cooperative_groups_require_explicit_trusted_local_grant() {
+        let caps = BackendCapabilities {
+            process_tree_cleanup: false,
+            cooperative_process_group: true,
+            ..full()
+        };
+        let r = request(Requirements {
+            isolation: Isolation::TrustedLocal,
+            network: Network::Inherit,
+        });
+        let policy = OperatorPolicy {
+            allow_trusted_local: true,
+            allow_network_inherit: true,
+            allow_cooperative_process_group: false,
+        };
+        assert_eq!(
+            admit(&r, caps, policy),
+            Err(AdmissionError::ProcessTreeCleanupUnsupported)
+        );
+        let policy = OperatorPolicy {
+            allow_cooperative_process_group: true,
+            ..policy
+        };
+        assert_eq!(admit(&r, caps, policy), Ok(()));
+        assert_eq!(
+            admit(&request(Requirements::default()), caps, policy),
+            Err(AdmissionError::ProcessTreeCleanupUnsupported)
+        );
+    }
+
+    #[test]
     fn request_cannot_grant_itself_trusted_local_access() {
         let r = request(Requirements {
             isolation: Isolation::TrustedLocal,
@@ -205,6 +245,7 @@ mod tests {
         let policy = OperatorPolicy {
             allow_trusted_local: true,
             allow_network_inherit: false,
+            allow_cooperative_process_group: false,
         };
         assert_eq!(
             admit(&r, caps, policy),

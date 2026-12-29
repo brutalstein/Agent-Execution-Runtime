@@ -56,6 +56,7 @@ fn policy() -> OperatorPolicy {
     OperatorPolicy {
         allow_trusted_local: true,
         allow_network_inherit: true,
+        allow_cooperative_process_group: false,
     }
 }
 

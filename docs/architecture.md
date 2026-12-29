@@ -39,3 +39,7 @@ The runtime crate depends on protocol and owns single-dispatch orchestration, ca
 ## ADR-0008: Windows first, atomic containment
 
 Use a dedicated target-gated Windows backend crate and pinned windows-sys bindings. Associate the process with the Job Object at creation through the extended job list rather than racing a post-launch assignment. Permit unsafe only inside the native module. Runtime admission and backend authorization are separate; the latter is required before dispatch. The scoped first backend intentionally declines OS isolation and network-denial capabilities. Read output with bounded single-reader polling first; IOCP and additional performance changes require evidence. See docs/windows-supervisor.md.
+
+## ADR-0009: Do not equate Unix process groups with OS-managed containment
+
+A separate cooperative_process_group capability and explicit operator grant are required, only for TrustedLocal. Retain wait ownership until group signaling is complete, then reap and observe group absence. A failed confirmation quarantines the backend. The Linux/macOS candidate uses direct execve, nonblocking pipes and narrowly scoped libc FFI rather than a custom shell. No security or resource-isolation claim. See docs/unix-supervisor.md.

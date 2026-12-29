@@ -12,7 +12,7 @@ Isolation defaults to Required; network defaults to Deny. TrustedLocal and Inher
 
 ## Admission
 
-Admission takes a validated request, verified backend capabilities, and independently supplied operator policy. It rejects unless direct execution, process-tree cleanup, requested isolation and network denial, and required timeout/output limits are supported. TrustedLocal and Inherit additionally require distinct operator grants. No defaults authorize them. Capability declarations are not evidence of OS enforcement; the phase-0 implementation has no real backend. Admission does not authorize a particular executable, workspace or identity; real backend integration additionally requires those controls.
+Admission takes a validated request, verified backend capabilities, and independently supplied operator policy. It rejects unless direct execution, OS-managed process-tree member cleanup (or cooperative process-group cleanup with an explicit independent operator grant and TrustedLocal), requested isolation and network denial, and required timeout/output limits are supported. Cooperative process groups are not full containment; their receipt capability must remain distinguishable. TrustedLocal and Inherit additionally require distinct operator grants. No defaults authorize them. Capability declarations are not evidence of OS enforcement; the phase-0 implementation has no real backend. Admission does not authorize a particular executable, workspace or identity; real backend integration additionally requires those controls.
 
 ## Lifecycle
 

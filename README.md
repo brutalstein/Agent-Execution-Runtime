@@ -2,7 +2,7 @@
 
 An experimental, correctness-first foundation for portable and verifiable AI-agent execution.
 
-**Status: Phase 1b-Windows candidate.** The in-process Windows backend executes explicitly approved native EXEs in trusted-local mode and returns bounded raw output and observed termination receipts. Its Job Object contains ordinary job-member descendants; it is not an OS security sandbox. Linux/macOS native backends, CLI execution, MCP, performance claims and stable wire transport are not implemented. Phase 1a passed cross-platform CI; verify this candidate's own CI before relying on it. A successful plan remains structural validation only.
+**Status: Phase 1c candidate.** The Windows trusted-local backend uses Job Objects; the Linux/macOS candidate uses explicitly opt-in cooperative process groups. Neither is a security sandbox. All native results are subject to exact-commit CI. CLI execution, MCP, stable wire transport and performance claims remain unimplemented.
 
 ## Design
 
@@ -28,6 +28,10 @@ Doctor and plan are offline diagnostics, not an execution service. The test-fixt
 ## Windows native backend
 
 See [Windows supervisor design and usage](docs/windows-supervisor.md) and [Windows hardening](docs/windows-hardening.md) for the Rust API, policy boundary, dependency and native tests. The CLI remains diagnostic-only; `doctor` does not claim a general execution interface.
+
+## Unix native backend
+
+See [Unix supervisor](docs/unix-supervisor.md) for the separate cooperative-cleanup contract, native implementation and limitations.
 
 ## Engineering record
 
