@@ -40,6 +40,10 @@ use crate::{
         SnapshotFileEntry, WorkspaceSearchSnapshot, compute_trigram_mask,
     },
     error::{CliError, ErrorCategory},
+    persistent_index::{
+        self, CandidateSet, ExtractedFileIndex, PersistentWorkspaceIndex, TrigramScratch,
+        collect_ignore_dep_records, extract_file_record, is_mtime_racy, mtime_to_ns,
+    },
     planner::{PlanDecision, plan_native_decision},
 };
 
@@ -1751,15 +1755,58 @@ fn run_search_text(
                 }
             }
         } else {
+            // Try loading a checksum-verified persistent workspace trigram index.
+            // Under Strict mode, we STILL perform a metadata-only directory walk to
+            // reconcile every live file's presence, size, mtime, and racy-window,
+            // safely skipping `File::open()` ONLY for unmodified non-racy non-candidates!
+            let loaded_disk_index: Option<Arc<PersistentWorkspaceIndex>> =
+                if persistent_index::persistent_index_enabled()
+                    && consistency != CacheConsistencyMode::Bypass
+                {
+                    persistent_index::load_index(target, respect_gitignore, include_hidden)
+                        .filter(|idx| idx.ignore_deps_valid(target))
+                        .map(Arc::new)
+                } else {
+                    None
+                };
+
+            let disk_candidate_mask: Option<Arc<Vec<bool>>> = if let Some(idx) =
+                loaded_disk_index.as_ref()
+                && is_literal
+            {
+                match idx.candidates_for_literals(&all_pats, case_insensitive) {
+                    CandidateSet::DocIds(ids) => {
+                        let mut mask = vec![false; idx.files.len()];
+                        for id in ids {
+                            if let Some(slot) = mask.get_mut(id as usize) {
+                                *slot = true;
+                            }
+                        }
+                        Some(Arc::new(mask))
+                    }
+                    CandidateSet::AllFiles => None,
+                }
+            } else {
+                None
+            };
+
+            let build_disk_index = loaded_disk_index.is_none()
+                && extensions.is_empty()
+                && persistent_index::persistent_index_enabled()
+                && consistency != CacheConsistencyMode::Bypass;
+
             let collect_snapshot = cache.is_some()
                 && consistency == CacheConsistencyMode::WatcherAssisted
-                && snap_key.is_some();
+                && snap_key.is_some()
+                && loaded_disk_index.is_none();
             let snap_gen_before = if collect_snapshot {
                 cache.map(|c| c.ensure_workspace_watch(workspace_root))
             } else {
                 None
             };
             let snap_entries: Arc<Mutex<Vec<SnapshotFileEntry>>> = Arc::new(Mutex::new(Vec::new()));
+            let disk_records: Arc<Mutex<Vec<ExtractedFileIndex>>> =
+                Arc::new(Mutex::new(Vec::new()));
             let snap_total_bytes = Arc::new(AtomicUsize::new(0));
             let snap_overflowed = Arc::new(AtomicBool::new(false));
             let snap_budget = MAX_SEARCH_SNAPSHOT_TOTAL_BYTES / 2;
@@ -1785,11 +1832,13 @@ fn run_search_text(
                 files: Vec<(String, usize)>,
                 pat_counts: Vec<usize>,
                 snaps: Vec<SnapshotFileEntry>,
+                disk_recs: Vec<ExtractedFileIndex>,
                 ignore_deps: Vec<PathBuf>,
                 shared_hits: Arc<Mutex<Vec<MatchHit>>>,
                 shared_files: Arc<Mutex<Vec<(String, usize)>>>,
                 shared_pats: Arc<Mutex<Vec<usize>>>,
                 shared_snaps: Arc<Mutex<Vec<SnapshotFileEntry>>>,
+                shared_disk_recs: Arc<Mutex<Vec<ExtractedFileIndex>>>,
                 shared_deps: Arc<Mutex<Vec<PathBuf>>>,
             }
             impl Drop for SearchFlusher {
@@ -1814,6 +1863,11 @@ fn run_search_text(
                     {
                         g.append(&mut self.snaps);
                     }
+                    if !self.disk_recs.is_empty()
+                        && let Ok(mut g) = self.shared_disk_recs.lock()
+                    {
+                        g.append(&mut self.disk_recs);
+                    }
                     if !self.ignore_deps.is_empty()
                         && let Ok(mut g) = self.shared_deps.lock()
                     {
@@ -1828,14 +1882,17 @@ fn run_search_text(
                     files: Vec::new(),
                     pat_counts: vec![0usize; pat_len],
                     snaps: Vec::new(),
+                    disk_recs: Vec::new(),
                     ignore_deps: Vec::new(),
                     shared_hits: Arc::clone(&hits),
                     shared_files: Arc::clone(&file_counts),
                     shared_pats: Arc::clone(&pattern_counts),
                     shared_snaps: Arc::clone(&snap_entries),
+                    shared_disk_recs: Arc::clone(&disk_records),
                     shared_deps: Arc::clone(&discovered_ignore_deps),
                 };
                 let mut scratch = Vec::with_capacity(32 * 1024);
+                let mut tri_scratch = TrigramScratch::new();
                 let root_arc = Arc::clone(&root_arc);
                 let target_arc = Arc::clone(&target_arc);
                 let exts_arc = Arc::clone(&exts_arc);
@@ -1845,6 +1902,8 @@ fn run_search_text(
                 let global_hits = Arc::clone(&global_hits_collected);
                 let snap_total = Arc::clone(&snap_total_bytes);
                 let snap_over = Arc::clone(&snap_overflowed);
+                let disk_idx_ref = loaded_disk_index.clone();
+                let cand_mask_ref = disk_candidate_mask.clone();
                 let aborted = Arc::clone(&aborted);
                 let cancel = cancel.clone();
 
@@ -1876,17 +1935,59 @@ fn run_search_text(
                     if !has_matching_ext(path, &exts_arc) {
                         return ignore::WalkState::Continue;
                     }
-                    let hint_len = if cfg!(windows) {
-                        dent.metadata().ok().map(|m| m.len())
+
+                    // Strict persistent-index reconciliation: verify live OS metadata
+                    // before skipping any non-candidate file.
+                    let meta_opt = if disk_idx_ref.is_some() || build_disk_index || cfg!(windows) {
+                        dent.metadata().ok()
                     } else {
                         None
                     };
+                    let mut rel_cached: Option<String> = None;
+                    if let (Some(idx), Some(mask), Some(meta)) = (
+                        disk_idx_ref.as_ref(),
+                        cand_mask_ref.as_ref(),
+                        meta_opt.as_ref(),
+                    ) {
+                        let rel = rel_display(path, &target_arc);
+                        let mtime = meta.modified().ok();
+                        if !is_mtime_racy(mtime)
+                            && let Some((doc_id, rec)) = idx.lookup_file(&rel)
+                            && rec.size == meta.len()
+                            && rec.mtime_ns == mtime_to_ns(mtime)
+                            && !rec.is_always_scan()
+                            && !mask.get(doc_id).copied().unwrap_or(true)
+                        {
+                            files_scanned.fetch_add(1, Ordering::Relaxed);
+                            return ignore::WalkState::Continue;
+                        }
+                        rel_cached = Some(rel);
+                    }
+
+                    let hint_len = meta_opt.as_ref().map(|m| m.len());
                     let Ok(Some(n)) = read_sized_into_scratch(path, hint_len, &mut scratch) else {
                         return ignore::WalkState::Continue;
                     };
                     files_scanned.fetch_add(1, Ordering::Relaxed);
                     bytes_read.fetch_add(n, Ordering::Relaxed);
                     let raw = &scratch[..n];
+
+                    if build_disk_index {
+                        let rel = rel_cached
+                            .get_or_insert_with(|| rel_display(path, &target_arc))
+                            .clone();
+                        let (sz, mt_ns) = match meta_opt.as_ref() {
+                            Some(m) => (m.len(), mtime_to_ns(m.modified().ok())),
+                            None => (n as u64, 0),
+                        };
+                        flusher.disk_recs.push(extract_file_record(
+                            rel,
+                            raw,
+                            sz,
+                            mt_ns,
+                            &mut tri_scratch,
+                        ));
+                    }
 
                     let rel_opt = if collect_snapshot && !snap_over.load(Ordering::Relaxed) {
                         if n <= MAX_SNAPSHOT_FILE_BYTES {
@@ -1895,7 +1996,9 @@ fn run_search_text(
                                 let is_bin = is_probably_binary(raw);
                                 let trigram_mask =
                                     if is_bin { 0 } else { compute_trigram_mask(raw) };
-                                let rel = rel_display(path, &target_arc);
+                                let rel = rel_cached
+                                    .take()
+                                    .unwrap_or_else(|| rel_display(path, &target_arc));
                                 flusher.snaps.push(SnapshotFileEntry {
                                     rel_path: rel.clone(),
                                     abs_path: path.to_path_buf(),
@@ -1906,14 +2009,14 @@ fn run_search_text(
                                 Some(rel)
                             } else {
                                 snap_over.store(true, Ordering::Relaxed);
-                                None
+                                rel_cached
                             }
                         } else {
                             snap_over.store(true, Ordering::Relaxed);
-                            None
+                            rel_cached
                         }
                     } else {
-                        None
+                        rel_cached
                     };
 
                     let has_match = match matcher.as_ref() {
@@ -1939,6 +2042,27 @@ fn run_search_text(
                     ignore::WalkState::Continue
                 })
             });
+
+            if !aborted.load(Ordering::Relaxed) && build_disk_index {
+                let records = disk_records
+                    .lock()
+                    .map(|mut g| std::mem::take(&mut *g))
+                    .unwrap_or_default();
+                if !records.is_empty() {
+                    let mut dep_paths = collect_ancestor_ignore_deps(target, workspace_root);
+                    if let Ok(extra) = discovered_ignore_deps.lock() {
+                        dep_paths.extend(extra.iter().cloned());
+                    }
+                    let dep_recs = collect_ignore_dep_records(target, &dep_paths);
+                    let built = PersistentWorkspaceIndex::build(
+                        respect_gitignore,
+                        include_hidden,
+                        dep_recs,
+                        records,
+                    );
+                    let _ = persistent_index::save_index(target, &built);
+                }
+            }
 
             if !aborted.load(Ordering::Relaxed)
                 && collect_snapshot
@@ -2201,6 +2325,15 @@ fn run_count_lines(
         .parents(respect_gitignore)
         .threads(optimal_walk_threads());
 
+    let loaded_disk_index: Option<Arc<PersistentWorkspaceIndex>> =
+        if persistent_index::persistent_index_enabled() {
+            persistent_index::load_index(target, respect_gitignore, include_hidden)
+                .filter(|idx| idx.ignore_deps_valid(target))
+                .map(Arc::new)
+        } else {
+            None
+        };
+
     let per_file: Arc<Mutex<Vec<(String, usize, usize)>>> = Arc::new(Mutex::new(Vec::new()));
     let ignore_deps: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
     let total_lines = Arc::new(AtomicUsize::new(0));
@@ -2229,6 +2362,7 @@ fn run_count_lines(
         let root_arc = Arc::clone(&root_arc);
         let target_arc = Arc::clone(&target_arc);
         let exts_arc = Arc::clone(&exts_arc);
+        let disk_idx_ref = loaded_disk_index.clone();
         let cancel = cancel.clone();
 
         Box::new(move |entry| {
@@ -2259,11 +2393,34 @@ fn run_count_lines(
             if !has_matching_ext(path, &exts_arc) {
                 return ignore::WalkState::Continue;
             }
-            let hint_len = if cfg!(windows) {
-                dent.metadata().ok().map(|m| m.len())
+            let meta_opt = if disk_idx_ref.is_some() || cfg!(windows) {
+                dent.metadata().ok()
             } else {
                 None
             };
+            let mut rel_cached: Option<String> = None;
+            if let (Some(idx), Some(meta)) = (disk_idx_ref.as_ref(), meta_opt.as_ref()) {
+                let rel = rel_display(path, &target_arc);
+                let mtime = meta.modified().ok();
+                if !is_mtime_racy(mtime)
+                    && let Some((_, rec)) = idx.lookup_file(&rel)
+                    && rec.size == meta.len()
+                    && rec.mtime_ns == mtime_to_ns(mtime)
+                    && rec.has_line_count()
+                {
+                    let lines = rec.line_count as usize;
+                    let n = meta.len() as usize;
+                    total_lines.fetch_add(lines, Ordering::Relaxed);
+                    total_bytes.fetch_add(n, Ordering::Relaxed);
+                    files_scanned.fetch_add(1, Ordering::Relaxed);
+                    if top_n.is_some() {
+                        flusher.local.push((rel, lines, n));
+                    }
+                    return ignore::WalkState::Continue;
+                }
+                rel_cached = Some(rel);
+            }
+            let hint_len = meta_opt.as_ref().map(|m| m.len());
             let n = match read_sized_into_scratch(path, hint_len, &mut scratch) {
                 Ok(Some(n)) => n,
                 Ok(None) if hint_len == Some(0) => 0,
@@ -2278,9 +2435,8 @@ fn run_count_lines(
             total_bytes.fetch_add(n, Ordering::Relaxed);
             files_scanned.fetch_add(1, Ordering::Relaxed);
             if top_n.is_some() {
-                flusher
-                    .local
-                    .push((rel_display(path, &target_arc), lines, n));
+                let rel = rel_cached.unwrap_or_else(|| rel_display(path, &target_arc));
+                flusher.local.push((rel, lines, n));
             }
             ignore::WalkState::Continue
         })

@@ -15,6 +15,7 @@ pub mod integrations;
 pub mod mcp;
 pub mod native_ops;
 pub mod output;
+pub mod persistent_index;
 pub mod planner;
 pub mod profile;
 pub mod routing;
