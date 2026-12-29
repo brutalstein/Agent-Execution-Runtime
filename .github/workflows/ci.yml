@@ -1,0 +1,88 @@
+name: Foundation CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    env:
+      AER_TEST_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      AER_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+      CARGO_TERM_COLOR: never
+      RUST_BACKTRACE: "1"
+    steps:
+      - name: Checkout exact candidate commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify candidate and base ancestry
+        shell: pwsh
+        run: |
+          $actual = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:AER_TEST_SHA) {
+            throw "Checked-out commit is not the requested candidate"
+          }
+          if ($env:AER_BASE_SHA) {
+            git merge-base --is-ancestor $env:AER_BASE_SHA HEAD
+            if ($LASTEXITCODE -ne 0) {
+              throw "Candidate must contain the current PR base; update the branch"
+            }
+          }
+          "Tested commit: $actual" >> $env:GITHUB_STEP_SUMMARY
+      - name: Toolchain
+        run: rustup show
+      - name: Compiler version
+        id: compiler
+        run: rustc --version --verbose
+      - name: Formatting
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: cargo fmt --all -- --check
+      - name: Lint
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: cargo test --workspace --locked
+      - name: Release build
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: cargo build --workspace --release --locked
+      - name: CLI smoke check
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: cargo run --locked -p aer-cli -- doctor
+
+  required:
+    name: foundation-required
+    runs-on: ubuntu-24.04
+    needs: [verify]
+    if: ${{ always() }}
+    timeout-minutes: 5
+    env:
+      VERIFY_RESULT: ${{ needs.verify.result }}
+    steps:
+      - name: Require every platform
+        shell: bash
+        run: |
+          if [ "$VERIFY_RESULT" != "success" ]; then
+            echo "Cross-platform verification did not succeed: $VERIFY_RESULT"
+            exit 1
+          fi
+          echo "All platform verification jobs passed." >> "$GITHUB_STEP_SUMMARY"
