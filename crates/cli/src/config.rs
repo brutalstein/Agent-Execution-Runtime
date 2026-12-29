@@ -194,6 +194,11 @@ pub struct DefaultsConfig {
     pub timeout_ms: u64,
     #[serde(default = "default_output_bytes")]
     pub output_bytes: usize,
+    /// Optional operator-mandated minimum cache consistency policy for read-only
+    /// native operations. When omitted, defaults to `AER_CACHE_CONSISTENCY` if set
+    /// by the operator, else conservative `strict`. Callers may strengthen, never weaken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_consistency: Option<crate::cache::CacheConsistencyMode>,
 }
 
 fn default_isolation() -> ConfigIsolation {
@@ -219,6 +224,7 @@ impl Default for DefaultsConfig {
             network: ConfigNetwork::Deny,
             timeout_ms: default_timeout_ms(),
             output_bytes: default_output_bytes(),
+            cache_consistency: None,
         }
     }
 }
@@ -350,6 +356,12 @@ pub struct OperatorConfig {
     pub defaults: DefaultsConfig,
     #[serde(default)]
     pub resources: ResourcesConfig,
+    /// Explicit canonical workspace roots authorized by the operator for
+    /// read-only native operations (`aer_native`). When non-empty, native
+    /// operations are strictly scoped to these directories and do NOT inherit
+    /// working directories from unrelated approved executables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_workspaces: Vec<PathBuf>,
     #[serde(default)]
     pub programs: BTreeMap<String, ApprovedProgramConfig>,
 }
@@ -362,6 +374,7 @@ impl OperatorConfig {
             policy: PolicyConfig::default(),
             defaults: DefaultsConfig::default(),
             resources: ResourcesConfig::default(),
+            native_workspaces: Vec::new(),
             programs: BTreeMap::new(),
         }
     }
@@ -382,6 +395,7 @@ impl OperatorConfig {
                 ..DefaultsConfig::default()
             },
             resources: ResourcesConfig::default(),
+            native_workspaces: Vec::new(),
             programs: BTreeMap::new(),
         }
     }

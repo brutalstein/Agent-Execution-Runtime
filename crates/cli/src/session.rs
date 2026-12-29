@@ -187,10 +187,21 @@ impl SessionSnapshot {
         };
 
         let mut ws_roots = Vec::new();
-        for prog in config.programs.values() {
-            for candidate in std::iter::once(&prog.cwd).chain(prog.allowed_cwds.iter()) {
+        if !config.native_workspaces.is_empty() {
+            // Explicit operator-authorized native workspaces take strict precedence
+            // so unrelated approved executables do not silently expand read scope.
+            for candidate in &config.native_workspaces {
                 if !ws_roots.contains(candidate) {
                     ws_roots.push(candidate.clone());
+                }
+            }
+        } else if config.policy.allow_trusted_local {
+            // Backwards-compatible trusted-local scope derived from approved program workspaces.
+            for prog in config.programs.values() {
+                for candidate in std::iter::once(&prog.cwd).chain(prog.allowed_cwds.iter()) {
+                    if !ws_roots.contains(candidate) {
+                        ws_roots.push(candidate.clone());
+                    }
                 }
             }
         }
@@ -406,27 +417,80 @@ impl WarmSession {
         Ok(self.load_or_refresh(None)?.config.clone())
     }
 
-    /// Return the pre-canonicalized [`WorkspaceGuard`] and configuration digest
-    /// from the current validated snapshot in a single lookup (zero redundant
-    /// `canonicalize()` syscalls per native operation).
-    pub fn native_context(&self) -> Result<(Arc<WorkspaceGuard>, Arc<str>), CliError> {
+    /// Return the pre-canonicalized [`WorkspaceGuard`], configuration digest,
+    /// and operator-mandated cache consistency floor from the current validated
+    /// snapshot while strictly enforcing quarantine, trusted-local policy, and
+    /// isolation requirements.
+    pub fn native_context(
+        &self,
+    ) -> Result<
+        (
+            Arc<WorkspaceGuard>,
+            Arc<str>,
+            crate::cache::CacheConsistencyMode,
+        ),
+        CliError,
+    > {
+        if self.is_quarantined() {
+            return Err(CliError::new(
+                ErrorCategory::BackendUnavailable,
+                "execution session is quarantined after an unconfirmed cleanup",
+            )
+            .with_hint(
+                "Restart the AER session after resolving the unconfirmed process cleanup.",
+            ));
+        }
         let snap = self.load_or_refresh(None)?;
+        if !snap.policy.allow_trusted_local {
+            return Err(CliError::new(
+                ErrorCategory::AuthorizationRejected,
+                "native operations require explicit operator `allow_trusted_local = true` authorization",
+            )
+            .with_hint("Run `aer init --trusted-local` and explicitly approve a workspace."));
+        }
+        if snap.config.defaults.isolation == crate::config::ConfigIsolation::Required {
+            return Err(CliError::new(
+                ErrorCategory::AuthorizationRejected,
+                "native in-process operations cannot satisfy `isolation = \"required\"`",
+            )
+            .with_hint(
+                "Configure `defaults.isolation = \"trusted-local\"` when native in-process workspace operations are authorized.",
+            ));
+        }
         let guard = snap.workspace_guard.clone().ok_or_else(|| {
             CliError::new(
                 ErrorCategory::AuthorizationRejected,
                 "no authorized workspace directories are configured for native operations",
             )
             .with_hint(
-                "Approve a workspace via `aer profile apply --cwd . --yes` or `aer approve`.",
+                "Authorize a workspace via `aer workspace allow --path .`, `aer profile apply --cwd . --yes`, or `aer approve`.",
             )
         })?;
-        Ok((guard, Arc::clone(&snap.config_digest_hex)))
+        // Operator policy: explicit `defaults.cache_consistency` in config.toml
+        // takes precedence (combined with env floor if env is stricter); otherwise
+        // falls back to `AER_CACHE_CONSISTENCY` or conservative `Strict`.
+        let env_mode = std::env::var("AER_CACHE_CONSISTENCY")
+            .ok()
+            .and_then(|v| crate::cache::CacheConsistencyMode::parse(&v));
+        let effective_policy = match (snap.config.defaults.cache_consistency, env_mode) {
+            (Some(cfg_m), Some(env_m)) => {
+                if env_m.strength() >= cfg_m.strength() {
+                    env_m
+                } else {
+                    cfg_m
+                }
+            }
+            (Some(cfg_m), None) => cfg_m,
+            (None, Some(env_m)) => env_m,
+            (None, None) => crate::cache::CacheConsistencyMode::Strict,
+        };
+        Ok((guard, Arc::clone(&snap.config_digest_hex), effective_policy))
     }
 
     /// Return the deduplicated list of operator-authorized canonical workspace
     /// roots across all approved programs in the current snapshot.
     pub fn authorized_workspaces(&self) -> Result<Vec<PathBuf>, CliError> {
-        let (guard, _) = self.native_context()?;
+        let (guard, _, _) = self.native_context()?;
         Ok(guard.roots().to_vec())
     }
 
@@ -476,6 +540,36 @@ impl WarmSession {
                 )
             });
         };
+
+        // Fast path: avoid re-reading and SHA-256 hashing `config.toml` on every
+        // warm call when file metadata matches and is outside the 2-second racy window.
+        if let Ok(meta) = std::fs::metadata(path)
+            && let Ok(guard) = self.snapshot.read()
+            && let Some(existing) = guard.as_ref()
+            && let Some(prev_fp) = existing.config_fingerprint
+        {
+            let cur_len = meta.len();
+            let cur_mod = meta.modified().ok();
+            let cur_cre = meta.created().ok();
+            let is_racy = match cur_mod {
+                None => true,
+                Some(m) => match SystemTime::now().duration_since(m) {
+                    Ok(age) => age <= EXE_RACY_WINDOW,
+                    Err(_) => true,
+                },
+            };
+            if !is_racy
+                && cur_len == prev_fp.len
+                && cur_mod == prev_fp.modified
+                && cur_cre == prev_fp.created
+                && check_alias.is_none_or(|alias| {
+                    !existing.config.programs.contains_key(alias)
+                        || existing.executable_unchanged(alias)
+                })
+            {
+                return Ok(Arc::clone(existing));
+            }
+        }
 
         let disk_fp = FileFingerprint::of_full(path)?;
         if let Ok(guard) = self.snapshot.read()

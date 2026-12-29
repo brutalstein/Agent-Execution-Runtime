@@ -73,17 +73,21 @@ pub const MAX_SNAPSHOT_FILE_BYTES: usize = 128 * 1024;
 const MAX_DIRTY_PATHS: usize = 64;
 
 /// Caller/operator-configured consistency policy for read-only native cache lookups.
+///
+/// Strength order (weakest -> strongest): `WatcherAssisted < Strict < Bypass`.
+/// An operator-mandated consistency floor cannot be weakened by a per-request parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheConsistencyMode {
     /// Only serve cached results when every backing file/dir dependency is
     /// synchronously verified against the OS (plus racy-mtime content hashing).
-    /// Large multi-file walks that cannot be cheaply validated bypass the cache.
+    /// Large multi-file walks that cannot be cheaply validated bypass the cache
+    /// unless accelerated by a strictly verified persistent index.
+    #[default]
     Strict,
     /// Synchronous strict validation for single-file, `list_dir`, `repo_inspect`,
     /// and small trees; explicitly labeled watcher-assisted eventual caching for
     /// large multi-file walks when a healthy live OS watcher is active.
-    #[default]
     WatcherAssisted,
     /// Always bypass cache and compute fresh.
     Bypass,
@@ -103,7 +107,30 @@ impl CacheConsistencyMode {
         std::env::var("AER_CACHE_CONSISTENCY")
             .ok()
             .and_then(|v| Self::parse(&v))
-            .unwrap_or(Self::WatcherAssisted)
+            .unwrap_or(Self::Strict)
+    }
+
+    pub fn strength(self) -> u8 {
+        match self {
+            Self::WatcherAssisted => 0,
+            Self::Strict => 1,
+            Self::Bypass => 2,
+        }
+    }
+
+    /// Enforce monotonic non-weakening against an operator-mandated policy floor.
+    /// Requests may match or strengthen (`WatcherAssisted -> Strict -> Bypass`),
+    /// never weaken.
+    pub fn enforce_policy(policy: Self, requested: Option<Self>) -> Result<Self, String> {
+        match requested {
+            None => Ok(policy),
+            Some(req) if req.strength() >= policy.strength() => Ok(req),
+            Some(req) => Err(format!(
+                "requested cache consistency `{}` weakens operator-mandated policy `{}`",
+                req.as_str(),
+                policy.as_str()
+            )),
+        }
     }
 
     pub fn as_str(self) -> &'static str {
@@ -511,11 +538,65 @@ impl Shard {
     }
 }
 
+struct DirtyEvent {
+    generation: u64,
+    paths: Vec<PathBuf>,
+}
+
 struct DirtyTracker {
-    /// Modified file paths eligible for incremental snapshot refresh.
-    modified_files: HashSet<PathBuf>,
-    /// True if structural/overflow/create/remove/rename event occurred.
-    structural_change: bool,
+    /// Bounded monotonic log of in-place file modification events so multiple
+    /// snapshots for the same workspace can each read events since their own
+    /// `generation` without stealing events from one another.
+    events: std::collections::VecDeque<DirtyEvent>,
+    /// Highest generation at which a structural change, overflow, or log truncation occurred.
+    last_structural_gen: u64,
+}
+
+impl DirtyTracker {
+    fn new(initial_gen: u64) -> Self {
+        Self {
+            events: std::collections::VecDeque::new(),
+            last_structural_gen: initial_gen,
+        }
+    }
+
+    fn record_modify(&mut self, generation: u64, paths: Vec<PathBuf>) {
+        if paths.is_empty() || paths.len() > MAX_DIRTY_PATHS {
+            self.record_structural(generation);
+            return;
+        }
+        self.events.push_back(DirtyEvent { generation, paths });
+        while self.events.len() > MAX_DIRTY_PATHS {
+            if let Some(evicted) = self.events.pop_front() {
+                self.last_structural_gen = self.last_structural_gen.max(evicted.generation);
+            }
+        }
+    }
+
+    fn record_structural(&mut self, generation: u64) {
+        self.last_structural_gen = self.last_structural_gen.max(generation);
+        self.events.clear();
+    }
+
+    /// Return all modified paths strictly after `since_gen` if no structural change
+    /// or log truncation occurred after `since_gen`.
+    fn modified_since(&self, since_gen: u64) -> Option<Vec<PathBuf>> {
+        if self.last_structural_gen > since_gen {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for ev in &self.events {
+            if ev.generation > since_gen {
+                for p in &ev.paths {
+                    if seen.insert(p.clone()) {
+                        out.push(p.clone());
+                    }
+                }
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
 }
 
 struct WorkspaceWatch {
@@ -613,7 +694,7 @@ impl AdaptiveCache {
         self.default_consistency
             .read()
             .map(|g| *g)
-            .unwrap_or(CacheConsistencyMode::WatcherAssisted)
+            .unwrap_or(CacheConsistencyMode::Strict)
     }
 
     pub fn set_default_consistency(&self, mode: CacheConsistencyMode) {
@@ -654,8 +735,7 @@ impl AdaptiveCache {
         {
             w.generation.store(new_gen, Ordering::Release);
             if let Ok(mut d) = w.dirty.lock() {
-                d.structural_change = true;
-                d.modified_files.clear();
+                d.record_structural(new_gen);
             }
         }
         for shard in &self.shards {
@@ -722,8 +802,7 @@ impl AdaptiveCache {
             w.healthy.store(false, Ordering::Release);
             w.overflows.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut d) = w.dirty.lock() {
-                d.structural_change = true;
-                d.modified_files.clear();
+                d.record_structural(new_gen);
             }
         }
         self.watcher_overflows.fetch_add(1, Ordering::Relaxed);
@@ -737,7 +816,7 @@ impl AdaptiveCache {
         let w = watches.get(workspace_root)?;
         w.generation.store(new_gen, Ordering::Release);
         if let Ok(mut d) = w.dirty.lock() {
-            d.structural_change = true;
+            d.record_structural(new_gen);
         }
         Some(new_gen)
     }
@@ -785,10 +864,7 @@ impl AdaptiveCache {
         let generation = Arc::new(AtomicU64::new(initial_gen));
         let healthy = Arc::new(AtomicBool::new(true));
         let overflows = Arc::new(AtomicU64::new(0));
-        let dirty = Arc::new(Mutex::new(DirtyTracker {
-            modified_files: HashSet::new(),
-            structural_change: false,
-        }));
+        let dirty = Arc::new(Mutex::new(DirtyTracker::new(initial_gen)));
 
         let gen_cb = Arc::clone(&generation);
         let global_gen_cb = Arc::clone(&self.next_generation);
@@ -804,21 +880,15 @@ impl AdaptiveCache {
                         gen_cb.store(next, Ordering::Release);
                         if let Ok(mut d) = dirty_cb.lock() {
                             if ev.need_rescan() {
-                                d.structural_change = true;
-                                d.modified_files.clear();
+                                d.record_structural(next);
                                 healthy_cb.store(false, Ordering::Release);
                                 overflows_cb.fetch_add(1, Ordering::Relaxed);
                             } else if matches!(ev.kind, EventKind::Modify(_))
                                 && !ev.paths.is_empty()
-                                && !d.structural_change
-                                && d.modified_files.len() + ev.paths.len() <= MAX_DIRTY_PATHS
                             {
-                                for p in ev.paths {
-                                    d.modified_files.insert(p);
-                                }
+                                d.record_modify(next, ev.paths);
                             } else {
-                                d.structural_change = true;
-                                d.modified_files.clear();
+                                d.record_structural(next);
                             }
                         }
                     }
@@ -829,8 +899,7 @@ impl AdaptiveCache {
                     healthy_cb.store(false, Ordering::Release);
                     overflows_cb.fetch_add(1, Ordering::Relaxed);
                     if let Ok(mut d) = dirty_cb.lock() {
-                        d.structural_change = true;
-                        d.modified_files.clear();
+                        d.record_structural(next);
                     }
                 }
             });
@@ -914,18 +983,14 @@ impl AdaptiveCache {
             return Some(current);
         }
 
-        // Check whether only known files were modified in-place (eligible for
-        // fast incremental update without a full tree walk).
+        // Check whether only known files were modified in-place since this
+        // snapshot's own generation (non-destructive read so sibling snapshots
+        // on the same workspace also observe the same events).
         let dirty_paths: Option<Vec<PathBuf>> = {
             let watches = self.watches.lock().ok()?;
             let w = watches.get(&key.workspace_root)?;
-            let mut d = w.dirty.lock().ok()?;
-            if d.structural_change || d.modified_files.is_empty() {
-                None
-            } else {
-                let paths: Vec<PathBuf> = d.modified_files.drain().collect();
-                Some(paths)
-            }
+            let d = w.dirty.lock().ok()?;
+            d.modified_since(current.generation)
         };
 
         let Some(dirty_paths) = dirty_paths else {
@@ -1729,6 +1794,8 @@ mod tests {
     fn bounded_cache_evicts_when_budget_exceeded() {
         let ws = temp_ws("evict");
         let cache = AdaptiveCache::new(16 * 64 * 1024);
+        assert_eq!(cache.default_consistency(), CacheConsistencyMode::Strict);
+        cache.set_default_consistency(CacheConsistencyMode::WatcherAssisted);
         for i in 0..40 {
             let key = CacheKey::new(ws.clone(), "op", &format!("k-{i}"), "cfg");
             let payload = vec![b'x'; 40 * 1024];

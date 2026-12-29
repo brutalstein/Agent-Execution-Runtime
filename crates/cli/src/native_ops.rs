@@ -1350,15 +1350,12 @@ fn scan_raw_bytes_for_matches(
                     last_counted_line_start = line_start;
 
                     let line_bytes = &raw[line_start..line_end];
-                    let mut seen_pats = [false; 64];
-                    for mat in ac.find_iter(line_bytes) {
+                    let mut seen_pats = [false; MAX_SEARCH_PATTERNS];
+                    for mat in ac.find_overlapping_iter(line_bytes) {
                         let pid = mat.pattern().as_usize();
-                        if pid < seen_pats.len() {
-                            if !seen_pats[pid] {
-                                seen_pats[pid] = true;
-                                local_pat_counts[pid] += 1;
-                            }
-                        } else if pid < local_pat_counts.len() {
+                        if pid < seen_pats.len() && pid < local_pat_counts.len() && !seen_pats[pid]
+                        {
+                            seen_pats[pid] = true;
                             local_pat_counts[pid] += 1;
                         }
                     }
@@ -1517,7 +1514,7 @@ fn run_search_text(
     let matcher = if is_literal {
         let ac = AhoCorasickBuilder::new()
             .ascii_case_insensitive(case_insensitive)
-            .match_kind(MatchKind::LeftmostFirst)
+            .match_kind(MatchKind::Standard)
             .build(&all_pats)
             .map_err(|err| {
                 CliError::new(
@@ -2497,6 +2494,97 @@ fn run_text_transform(
     })
 }
 
+const MAX_GIT_META_BYTES: usize = 64 * 1024;
+const MAX_GIT_PACKED_REFS_BYTES: usize = 4 * 1024 * 1024;
+
+/// Strictly validate a symbolic Git ref name from `.git/HEAD` before joining
+/// onto `git_dir` (blocks `..` traversal, absolute paths, drive letters,
+/// backslashes, NUL/control bytes, and non-`refs/` targets).
+fn validate_git_ref_name(ref_name: &str) -> Result<(), CliError> {
+    if ref_name.is_empty()
+        || ref_name.len() > 512
+        || !ref_name.starts_with("refs/")
+        || ref_name.contains('\\')
+        || ref_name.contains(':')
+        || ref_name.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(CliError::new(
+            ErrorCategory::AuthorizationRejected,
+            format!("rejected malformed or unsafe git ref `{ref_name}`"),
+        ));
+    }
+    let rel = Path::new(ref_name);
+    if rel.is_absolute() {
+        return Err(CliError::new(
+            ErrorCategory::AuthorizationRejected,
+            format!("rejected absolute git ref `{ref_name}`"),
+        ));
+    }
+    for comp in rel.components() {
+        if !matches!(comp, std::path::Component::Normal(_)) {
+            return Err(CliError::new(
+                ErrorCategory::AuthorizationRejected,
+                format!("rejected path-traversing git ref `{ref_name}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Read a Git metadata file strictly within `workspace_root` after canonicalizing
+/// symlinks/reparse points and enforcing a hard streaming byte cap.
+fn read_bounded_git_file(
+    path: &Path,
+    workspace_root: &Path,
+    max_bytes: usize,
+) -> Result<String, CliError> {
+    let canon = fs::canonicalize(path).map_err(|err| {
+        CliError::new(
+            ErrorCategory::IoError,
+            format!("failed to resolve git metadata {}: {err}", path.display()),
+        )
+    })?;
+    if !canon.starts_with(workspace_root) {
+        return Err(CliError::new(
+            ErrorCategory::AuthorizationRejected,
+            format!(
+                "git metadata {} resolves outside authorized workspace root",
+                path.display()
+            ),
+        ));
+    }
+    let file = open_sequential(&canon).map_err(|err| {
+        CliError::new(
+            ErrorCategory::IoError,
+            format!("failed to open git metadata {}: {err}", path.display()),
+        )
+    })?;
+    let mut buf = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            CliError::new(
+                ErrorCategory::IoError,
+                format!("failed to read git metadata {}: {err}", path.display()),
+            )
+        })?;
+    if buf.len() > max_bytes {
+        return Err(CliError::new(
+            ErrorCategory::InvalidRequest,
+            format!(
+                "git metadata {} exceeds maximum allowed size ({max_bytes} bytes)",
+                path.display()
+            ),
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        CliError::new(
+            ErrorCategory::InvalidRequest,
+            format!("git metadata {} is not valid UTF-8", path.display()),
+        )
+    })
+}
+
 fn find_git_dir(start: &Path, workspace_root: &Path) -> Option<PathBuf> {
     let mut cur = start;
     loop {
@@ -2510,7 +2598,7 @@ fn find_git_dir(start: &Path, workspace_root: &Path) -> Option<PathBuf> {
             return None;
         }
         if dot_git.is_file()
-            && let Ok(content) = fs::read_to_string(&dot_git)
+            && let Ok(content) = read_bounded_git_file(&dot_git, workspace_root, MAX_GIT_META_BYTES)
             && let Some(rest) = content.trim().strip_prefix("gitdir:")
         {
             let resolved = cur.join(rest.trim());
@@ -2519,6 +2607,7 @@ fn find_git_dir(start: &Path, workspace_root: &Path) -> Option<PathBuf> {
             {
                 return Some(canon);
             }
+            return None;
         }
         if cur == workspace_root {
             break;
@@ -2530,7 +2619,7 @@ fn find_git_dir(start: &Path, workspace_root: &Path) -> Option<PathBuf> {
 
 fn resolve_git_commondir(git_dir: &Path, workspace_root: &Path) -> Option<PathBuf> {
     let commondir_file = git_dir.join("commondir");
-    let raw = fs::read_to_string(commondir_file).ok()?;
+    let raw = read_bounded_git_file(&commondir_file, workspace_root, MAX_GIT_META_BYTES).ok()?;
     let rel = raw.trim();
     if rel.is_empty() {
         return None;
@@ -2551,29 +2640,27 @@ fn run_repo_inspect(target: &Path, workspace_root: &Path) -> Result<CachedNative
         });
     };
     let head_path = git_dir.join("HEAD");
-    let head_raw = fs::read_to_string(&head_path).map_err(|err| {
-        CliError::new(
-            ErrorCategory::IoError,
-            format!("failed to read .git/HEAD: {err}"),
-        )
-    })?;
+    let head_raw = read_bounded_git_file(&head_path, workspace_root, MAX_GIT_META_BYTES)?;
     let head_trim = head_raw.trim();
     let mut bytes_read = head_raw.len() as u64;
     let common_dir = resolve_git_commondir(&git_dir, workspace_root);
     let (branch, detached, commit_sha) = if let Some(ref_name) = head_trim.strip_prefix("ref:") {
         let ref_name = ref_name.trim();
+        validate_git_ref_name(ref_name)?;
         let branch = ref_name
             .strip_prefix("refs/heads/")
             .unwrap_or(ref_name)
             .to_owned();
         let ref_file = git_dir.join(ref_name);
         let common_ref_file = common_dir.as_ref().map(|c| c.join(ref_name));
-        let sha = if let Ok(s) = fs::read_to_string(&ref_file) {
+        let sha = if ref_file.exists() {
+            let s = read_bounded_git_file(&ref_file, workspace_root, MAX_GIT_META_BYTES)?;
             bytes_read += s.len() as u64;
             Some(s.trim().to_owned())
         } else if let Some(cf) = common_ref_file
-            && let Ok(s) = fs::read_to_string(cf)
+            && cf.exists()
         {
+            let s = read_bounded_git_file(&cf, workspace_root, MAX_GIT_META_BYTES)?;
             bytes_read += s.len() as u64;
             Some(s.trim().to_owned())
         } else {
@@ -2581,17 +2668,24 @@ fn run_repo_inspect(target: &Path, workspace_root: &Path) -> Result<CachedNative
                 Some(git_dir.join("packed-refs")),
                 common_dir.as_ref().map(|c| c.join("packed-refs")),
             ];
-            packed_candidates.into_iter().flatten().find_map(|packed| {
-                fs::read_to_string(&packed).ok().and_then(|p| {
-                    bytes_read += p.len() as u64;
-                    p.lines().find_map(|line| {
-                        let mut parts = line.split_whitespace();
-                        let sha = parts.next()?;
-                        let name = parts.next()?;
-                        (name == ref_name).then(|| sha.to_owned())
-                    })
-                })
-            })
+            let mut found = None;
+            for packed in packed_candidates.into_iter().flatten() {
+                if !packed.exists() {
+                    continue;
+                }
+                let p = read_bounded_git_file(&packed, workspace_root, MAX_GIT_PACKED_REFS_BYTES)?;
+                bytes_read += p.len() as u64;
+                if let Some(sha_hit) = p.lines().find_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    let sha = parts.next()?;
+                    let name = parts.next()?;
+                    (name == ref_name).then(|| sha.to_owned())
+                }) {
+                    found = Some(sha_hit);
+                    break;
+                }
+            }
+            found
         };
         (Some(branch), false, sha)
     } else {
@@ -2676,7 +2770,9 @@ mod tests {
         let guard = WorkspaceGuard::new(vec![ws.clone()]).unwrap();
         let cache = AdaptiveCache::new(4 * 1024 * 1024);
         let token = CancellationToken::default();
-        let opts = NativeExecOptions::default();
+        let mut opts = NativeExecOptions::default();
+        assert_eq!(opts.consistency, CacheConsistencyMode::Strict);
+        opts.consistency = CacheConsistencyMode::WatcherAssisted;
 
         // Multi-pattern search (cold then warm).
         let search_op = NativeOp::SearchText {

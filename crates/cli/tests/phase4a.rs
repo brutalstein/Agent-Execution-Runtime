@@ -314,6 +314,7 @@ fn mcp_eliminates_output_duplication_supports_native_ops_digest_query_and_fair_p
     let cfg_path = setup_fixture_config(&root, &[&root]);
 
     let mut child = Command::new(aer_bin())
+        .env("AER_CACHE_CONSISTENCY", "watcher_assisted")
         .args([
             "--config",
             cfg_path.to_str().unwrap(),

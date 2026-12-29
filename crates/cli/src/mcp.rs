@@ -1215,17 +1215,17 @@ fn dispatch_native_tool(
     }
 
     let fresh = obj.get("fresh").and_then(Value::as_bool).unwrap_or(false);
-    let consistency = if fresh {
-        CacheConsistencyMode::Bypass
+    let requested_consistency = if fresh {
+        Some(CacheConsistencyMode::Bypass)
     } else if let Some(raw_c) = obj.get("consistency").and_then(Value::as_str) {
-        CacheConsistencyMode::parse(raw_c).ok_or_else(|| {
+        Some(CacheConsistencyMode::parse(raw_c).ok_or_else(|| {
             (
                 JSONRPC_INVALID_PARAMS,
                 format!("unsupported `consistency` value `{raw_c}` (expected strict, watcher_assisted, or bypass)"),
             )
-        })?
+        })?)
     } else {
-        state.cache.default_consistency()
+        None
     };
     let timeout_ms = obj
         .get("timeout_ms")
@@ -1254,7 +1254,7 @@ fn dispatch_native_tool(
         )
     })?;
 
-    let (guard, config_digest) = match state.session.native_context() {
+    let (guard, config_digest, policy_consistency) = match state.session.native_context() {
         Ok(ctx) => ctx,
         Err(err) => {
             let msg = err.message.clone();
@@ -1264,6 +1264,23 @@ fn dispatch_native_tool(
                     "category": crate::error::category_name(err.category),
                     "message": err.message,
                     "hint": err.hint,
+                }
+            });
+            return Ok(wrap_tool_result(val, msg, true, supports_structured));
+        }
+    };
+    let consistency = match CacheConsistencyMode::enforce_policy(
+        policy_consistency,
+        requested_consistency,
+    ) {
+        Ok(mode) => mode,
+        Err(msg) => {
+            let val = json!({
+                "ok": false,
+                "error": {
+                    "category": crate::error::category_name(crate::error::ErrorCategory::AuthorizationRejected),
+                    "message": msg,
+                    "hint": "Configure `defaults.cache_consistency = \"watcher_assisted\"` (or `AER_CACHE_CONSISTENCY=watcher_assisted`) if weaker eventual consistency is explicitly authorized by the operator.",
                 }
             });
             return Ok(wrap_tool_result(val, msg, true, supports_structured));
