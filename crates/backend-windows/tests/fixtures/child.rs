@@ -42,6 +42,67 @@ fn main() -> std::io::Result<()> {
             }
             Ok(())
         }
+        Some("probe-child") => {
+            fs::write("quota-child-ran", b"ran")?;
+            Ok(())
+        }
+        Some("process-quota") => {
+            let status = Command::new(env::current_exe()?)
+                .arg("probe-child")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let allowed = status.is_ok_and(|status| status.success());
+            println!("{}", if allowed { "allowed" } else { "denied" });
+            Ok(())
+        }
+        Some("memory-quota") => {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            };
+            // A fixed, bounded 128 MiB allocation. The control case must
+            // succeed; the lower job limit must reject committed memory.
+            // SAFETY: documented null-address allocation, fixed size.
+            let pointer = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    128 * 1024 * 1024,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE,
+                )
+            };
+            if pointer.is_null() {
+                println!("denied");
+            } else {
+                // SAFETY: release the exact allocation, with size zero.
+                assert_ne!(unsafe { VirtualFree(pointer, 0, MEM_RELEASE) }, 0);
+                println!("allowed");
+            }
+            Ok(())
+        }
+        Some("observed-tree") => {
+            // A separate test thread opens both process handles before
+            // allowing the root to exit. The descendant keeps pipes open.
+            #[allow(clippy::zombie_processes)]
+            let child = Command::new(env::current_exe()?)
+                .arg("sleep")
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .spawn()?;
+            fs::write("tree-pids.tmp", format!("{} {}", process::id(), child.id()))?;
+            fs::rename("tree-pids.tmp", "tree-pids")?;
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            while !std::path::Path::new("release-tree").exists() {
+                if std::time::Instant::now() >= until {
+                    process::exit(9);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            drop(child);
+            Ok(())
+        }
         Some("sleep") => {
             thread::sleep(Duration::from_secs(30));
             Ok(())

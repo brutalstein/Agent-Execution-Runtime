@@ -25,7 +25,8 @@ use windows_sys::Win32::{
     Storage::FileSystem::ReadFile,
     System::{
         JobObjects::{
-            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
             JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
             QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
@@ -43,7 +44,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::WindowsBackend;
+use crate::{JobLimits, WindowsBackend};
 
 const POLL: Duration = Duration::from_millis(2);
 const CLEANUP_GRACE: Duration = Duration::from_secs(2);
@@ -81,7 +82,7 @@ fn noninheritable(handle: &OwnedHandle) -> io::Result<()> {
     Ok(())
 }
 
-fn new_job() -> io::Result<OwnedHandle> {
+fn new_job(quota: JobLimits) -> io::Result<OwnedHandle> {
     // SAFETY: null attributes and name create an unnamed noninheritable job.
     let handle = unsafe { CreateJobObjectW(null(), null()) };
     if handle.is_null() {
@@ -90,7 +91,12 @@ fn new_job() -> io::Result<OwnedHandle> {
     // SAFETY: successful creation returned an owned handle.
     let job = unsafe { OwnedHandle::from_raw_handle(handle) };
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_JOB_MEMORY;
+    limits.BasicLimitInformation.LimitFlags = flags;
+    limits.BasicLimitInformation.ActiveProcessLimit = quota.active_processes();
+    limits.JobMemoryLimit = quota.committed_bytes();
     // SAFETY: initialized limits structure and matching information class.
     if unsafe {
         SetInformationJobObject(
@@ -102,6 +108,26 @@ fn new_job() -> io::Result<OwnedHandle> {
     } == 0
     {
         return Err(io::Error::last_os_error());
+    }
+    let mut observed = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    // SAFETY: matching information class and writable initialized buffer.
+    if unsafe {
+        QueryInformationJobObject(
+            raw(&job),
+            JobObjectExtendedLimitInformation,
+            (&mut observed as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if observed.BasicLimitInformation.LimitFlags != flags
+        || observed.BasicLimitInformation.ActiveProcessLimit != quota.active_processes()
+        || observed.JobMemoryLimit != quota.committed_bytes()
+    {
+        return Err(io::Error::other("job limit readback mismatch"));
     }
     Ok(job)
 }
@@ -266,7 +292,7 @@ struct Child {
 }
 
 fn launch(config: &WindowsBackend, mut command: Vec<u16>) -> io::Result<Child> {
-    let job = new_job()?;
+    let job = new_job(config.job_limits())?;
     let (stdin, stdin_writer) = pipe()?;
     let (stdout, stdout_writer) = pipe()?;
     let (stderr, stderr_writer) = pipe()?;

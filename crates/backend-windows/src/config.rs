@@ -16,6 +16,47 @@ pub enum ConfigError {
     InvalidExecutable,
     InvalidWorkingDirectory,
     InvalidEnvironment,
+    InvalidJobLimits,
+}
+
+/// Operator-controlled limits on ordinary members of one Windows job.
+/// Committed bytes are not a working-set, disk, or CPU quota.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobLimits {
+    active_processes: u32,
+    committed_bytes: usize,
+}
+
+impl JobLimits {
+    pub fn new(active_processes: u32, committed_bytes: usize) -> Result<Self, ConfigError> {
+        if !(1..=1024).contains(&active_processes)
+            || committed_bytes < 16 * 1024 * 1024
+            || committed_bytes as u64 > 64 * 1024 * 1024 * 1024
+        {
+            return Err(ConfigError::InvalidJobLimits);
+        }
+        Ok(Self {
+            active_processes,
+            committed_bytes,
+        })
+    }
+
+    pub fn active_processes(self) -> u32 {
+        self.active_processes
+    }
+
+    pub fn committed_bytes(self) -> usize {
+        self.committed_bytes
+    }
+}
+
+impl Default for JobLimits {
+    fn default() -> Self {
+        Self {
+            active_processes: 64,
+            committed_bytes: 1024 * 1024 * 1024,
+        }
+    }
 }
 
 /// All executable, cwd and environment configuration is supplied by a trusted
@@ -26,6 +67,7 @@ pub struct WindowsBackend {
     executable: Vec<u16>,
     cwd: Vec<u16>,
     environment: Vec<u16>,
+    job_limits: JobLimits,
 }
 
 impl WindowsBackend {
@@ -63,7 +105,19 @@ impl WindowsBackend {
             executable: wide_path(&executable).ok_or(ConfigError::InvalidExecutable)?,
             cwd: wide_path(&cwd).ok_or(ConfigError::InvalidWorkingDirectory)?,
             environment: environment_block(environment)?,
+            job_limits: JobLimits::default(),
         })
+    }
+
+    /// Replace default limits using validated, trusted operator settings.
+    #[must_use]
+    pub fn with_job_limits(mut self, limits: JobLimits) -> Self {
+        self.job_limits = limits;
+        self
+    }
+
+    pub fn job_limits(&self) -> JobLimits {
+        self.job_limits
     }
 
     pub(crate) fn executable(&self) -> &[u16] {
@@ -212,6 +266,23 @@ fn append_argument(line: &mut Vec<u16>, argument: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_limits_are_bounded_and_default_to_finite_values() {
+        let limits = JobLimits::default();
+        assert_eq!(limits.active_processes(), 64);
+        assert_eq!(limits.committed_bytes(), 1024 * 1024 * 1024);
+        assert!(JobLimits::new(1, 16 * 1024 * 1024).is_ok());
+        assert!(JobLimits::new(1024, 512 * 1024 * 1024).is_ok());
+        assert_eq!(JobLimits::new(0, 1024 * 1024 * 1024), Err(ConfigError::InvalidJobLimits));
+        assert_eq!(JobLimits::new(1025, 1024 * 1024 * 1024), Err(ConfigError::InvalidJobLimits));
+        assert_eq!(JobLimits::new(1, 0), Err(ConfigError::InvalidJobLimits));
+        assert_eq!(JobLimits::new(1, 16 * 1024 * 1024 - 1), Err(ConfigError::InvalidJobLimits));
+        if usize::BITS == 64 {
+            let excess = usize::try_from(64_u64 * 1024 * 1024 * 1024 + 1).unwrap();
+            assert_eq!(JobLimits::new(1, excess), Err(ConfigError::InvalidJobLimits));
+        }
+    }
 
     #[test]
     fn environment_is_sorted_and_double_terminated() {

@@ -27,7 +27,7 @@ Doctor and plan are offline diagnostics, not an execution service. The test-fixt
 
 ## Windows native backend
 
-See [Windows supervisor design and usage](docs/windows-supervisor.md) for the Rust API, policy boundary, dependency and native tests. The CLI remains diagnostic-only; `doctor` does not claim a general execution interface.
+See [Windows supervisor design and usage](docs/windows-supervisor.md) and [Windows hardening](docs/windows-hardening.md) for the Rust API, policy boundary, dependency and native tests. The CLI remains diagnostic-only; `doctor` does not claim a general execution interface.
 
 ## Engineering record
 

@@ -9,4 +9,4 @@ mod config;
 mod native;
 
 #[cfg(windows)]
-pub use config::{ConfigError, WindowsBackend};
+pub use config::{ConfigError, JobLimits, WindowsBackend};

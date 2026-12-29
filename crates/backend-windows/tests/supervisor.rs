@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aer_backend_windows::{ConfigError, WindowsBackend};
+use aer_backend_windows::{ConfigError, JobLimits, WindowsBackend};
 use aer_protocol::{
     AdmissionError, Isolation, Limits, Network, OperatorPolicy, Request, Requirements,
 };
@@ -270,4 +270,125 @@ fn relative_executable_path_is_refused() {
         ),
         Err(ConfigError::InvalidExecutable)
     ));
+}
+
+#[test]
+fn active_process_quota_has_positive_and_negative_controls() {
+    for (limit, expected) in [(2, "allowed"), (1, "denied")] {
+        let workspace = Workspace::new();
+        let backend = backend(&workspace)
+            .with_job_limits(JobLimits::new(limit, 512 * 1024 * 1024).unwrap());
+        let result = Runtime::new(backend, policy())
+            .execute(
+                request(&["process-quota"], 10_000, 256),
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        assert!(result.outcome().exited_zero(), "{result:?}");
+        let output = captured(&result);
+        assert!(output.is_lossless());
+        assert_eq!(String::from_utf8_lossy(output.stdout()).trim(), expected);
+        assert_eq!(workspace.0.join("quota-child-ran").exists(), limit == 2);
+    }
+}
+
+#[test]
+fn committed_memory_quota_has_positive_and_negative_controls() {
+    for (mib, expected) in [(512, "allowed"), (64, "denied")] {
+        let workspace = Workspace::new();
+        let backend = backend(&workspace)
+            .with_job_limits(JobLimits::new(4, mib * 1024 * 1024).unwrap());
+        let result = Runtime::new(backend, policy())
+            .execute(
+                request(&["memory-quota"], 10_000, 256),
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        assert!(result.outcome().exited_zero(), "{result:?}");
+        let output = captured(&result);
+        assert!(output.is_lossless());
+        assert_eq!(String::from_utf8_lossy(output.stdout()).trim(), expected);
+    }
+}
+
+#[test]
+fn root_and_descendant_are_independently_observed_terminated() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+
+    for cancel in [false, true] {
+        let workspace = Workspace::new();
+        let path = workspace.0.clone();
+        let token = CancellationToken::default();
+        let observer_token = token.clone();
+        let observer = thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(8);
+            let record = loop {
+                if let Ok(record) = fs::read_to_string(path.join("tree-pids")) {
+                    break record;
+                }
+                assert!(Instant::now() < until, "fixture never published live PIDs");
+                thread::sleep(Duration::from_millis(5));
+            };
+            let pids: Vec<u32> = record.split_whitespace()
+                .map(|s| s.parse().unwrap())
+                .collect();
+            assert_eq!(pids.len(), 2);
+            assert_ne!(pids[0], pids[1]);
+            let handles: Vec<OwnedHandle> = pids.into_iter().map(|pid| {
+                // SAFETY: synchronize-only handle to a live test fixture.
+                let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+                assert!(!handle.is_null());
+                // SAFETY: OpenProcess returned a fresh owned handle.
+                let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+                // SAFETY: live handle and zero-duration wait.
+                assert_eq!(unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) }, WAIT_TIMEOUT);
+                handle
+            }).collect();
+            if cancel {
+                observer_token.cancel();
+            } else {
+                fs::write(path.join("release-tree"), b"release").unwrap();
+            }
+            handles
+        });
+        let result = Runtime::new(backend(&workspace), policy())
+            .execute(request(&["observed-tree"], 12_000, 256), &token)
+            .unwrap();
+        let handles = observer.join().unwrap();
+        if cancel {
+            assert_eq!(result.outcome(), Outcome::Terminated(Termination::Cancelled));
+        } else {
+            assert!(result.outcome().exited_zero(), "{result:?}");
+        }
+        assert!(captured(&result).streams_complete());
+        for handle in handles {
+            // SAFETY: independently retained handles prevent PID reuse;
+            // zero-duration wait requires no extra cleanup grace.
+            assert_eq!(unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) }, WAIT_OBJECT_0);
+        }
+    }
+}
+
+#[test]
+fn removed_executable_reports_known_nonexecution() {
+    let workspace = Workspace::new();
+    let executable = workspace.0.join("gone.exe");
+    fs::copy(env!("CARGO_BIN_EXE_aer-windows-fixture"), &executable).unwrap();
+    let configured = WindowsBackend::new(
+        "fixture".into(),
+        executable.clone(),
+        workspace.0.clone(),
+        vec![],
+    )
+    .unwrap();
+    fs::remove_file(executable).unwrap();
+    let result = Runtime::new(configured, policy())
+        .execute(request(&["exit"], 1000, 64), &CancellationToken::default())
+        .unwrap();
+    assert_eq!(result.outcome(), Outcome::NotStarted(NotStarted::SpawnFailed));
+    assert!(matches!(result.output(), Output::Unavailable));
 }
