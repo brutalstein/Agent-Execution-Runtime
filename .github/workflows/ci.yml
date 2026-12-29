@@ -51,16 +51,22 @@ jobs:
       - name: Toolchain
         run: rustup show
       - name: Compiler version
+        id: compiler
         run: rustc --version --verbose
       - name: Formatting
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: cargo fmt --all -- --check
       - name: Lint
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: cargo test --workspace --locked
       - name: Release build
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: cargo build --workspace --release --locked
       - name: CLI smoke check
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: cargo run --locked -p aer-cli -- doctor
 
   required:

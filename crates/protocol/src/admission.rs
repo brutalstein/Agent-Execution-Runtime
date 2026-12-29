@@ -100,7 +100,11 @@ mod tests {
     fn defaults_never_admit_a_nonexistent_backend() {
         let r = request(Requirements::default());
         assert_eq!(
-            admit(&r, BackendCapabilities::default(), OperatorPolicy::default()),
+            admit(
+                &r,
+                BackendCapabilities::default(),
+                OperatorPolicy::default()
+            ),
             Err(AdmissionError::DirectExecUnsupported)
         );
     }
