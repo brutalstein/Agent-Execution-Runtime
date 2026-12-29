@@ -2,6 +2,8 @@
 
 CI is configured to run formatting, Clippy with warnings denied, locked tests, a release build and a CLI smoke check on Windows, Linux and macOS. A configured job is not a passed job; inspect actual run conclusions and logs for the exact SHA.
 
+PR verification checks out the immutable head commit explicitly rather than relying on a synthetic merge ref. It verifies the checked-out SHA and requires the recorded PR base to be an ancestor. Update stale branches before merge and recheck the base/head against the current PR metadata. Main pushes run verification again. The `foundation-required` gate fails if any matrix job fails, is cancelled, or is skipped. Configure branch protection to require this check before treating it as an enforced merge rule; the workflow alone does not enable repository protection.
+
 | Invariant | Phase-0 test evidence |
 | --- | --- |
 | Literal arguments, UTF-8 limits, NUL refusal | protocol request tests |
