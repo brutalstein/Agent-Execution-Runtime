@@ -19,7 +19,10 @@ impl Drop for Workspace {
 fn count_handles() -> u32 {
     let mut count = 0;
     // SAFETY: current-process pseudo handle is not owned; count is writable.
-    assert_ne!(unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) }, 0);
+    assert_ne!(
+        unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) },
+        0
+    );
     count
 }
 
@@ -57,7 +60,8 @@ fn request() -> Request {
 
 #[test]
 fn repeated_success_and_spawn_failure_do_not_leak_handles() {
-    let workspace = Workspace(std::env::temp_dir().join(format!("aer-handles-{}", std::process::id())));
+    let workspace =
+        Workspace(std::env::temp_dir().join(format!("aer-handles-{}", std::process::id())));
     fs::create_dir(&workspace.0).unwrap();
     let fixture = PathBuf::from(env!("CARGO_BIN_EXE_aer-windows-fixture"));
     let missing = workspace.0.join("missing.exe");
@@ -67,7 +71,12 @@ fn repeated_success_and_spawn_failure_do_not_leak_handles() {
     fs::remove_file(missing).unwrap();
     let token = CancellationToken::default();
     let mut cycle = || {
-        assert!(good.execute(request(), &token).unwrap().outcome().exited_zero());
+        assert!(
+            good.execute(request(), &token)
+                .unwrap()
+                .outcome()
+                .exited_zero()
+        );
         assert_eq!(
             bad.execute(request(), &token).unwrap().outcome(),
             Outcome::NotStarted(NotStarted::SpawnFailed)
@@ -81,5 +90,8 @@ fn repeated_success_and_spawn_failure_do_not_leak_handles() {
         cycle();
     }
     let after = count_handles();
-    assert_eq!(after, before, "handle count changed across 64 supervised attempts");
+    assert_eq!(
+        after, before,
+        "handle count changed across 64 supervised attempts"
+    );
 }

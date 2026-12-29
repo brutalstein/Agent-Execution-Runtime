@@ -274,13 +274,25 @@ mod tests {
         assert_eq!(limits.committed_bytes(), 1024 * 1024 * 1024);
         assert!(JobLimits::new(1, 16 * 1024 * 1024).is_ok());
         assert!(JobLimits::new(1024, 512 * 1024 * 1024).is_ok());
-        assert_eq!(JobLimits::new(0, 1024 * 1024 * 1024), Err(ConfigError::InvalidJobLimits));
-        assert_eq!(JobLimits::new(1025, 1024 * 1024 * 1024), Err(ConfigError::InvalidJobLimits));
+        assert_eq!(
+            JobLimits::new(0, 1024 * 1024 * 1024),
+            Err(ConfigError::InvalidJobLimits)
+        );
+        assert_eq!(
+            JobLimits::new(1025, 1024 * 1024 * 1024),
+            Err(ConfigError::InvalidJobLimits)
+        );
         assert_eq!(JobLimits::new(1, 0), Err(ConfigError::InvalidJobLimits));
-        assert_eq!(JobLimits::new(1, 16 * 1024 * 1024 - 1), Err(ConfigError::InvalidJobLimits));
+        assert_eq!(
+            JobLimits::new(1, 16 * 1024 * 1024 - 1),
+            Err(ConfigError::InvalidJobLimits)
+        );
         if usize::BITS == 64 {
             let excess = usize::try_from(64_u64 * 1024 * 1024 * 1024 + 1).unwrap();
-            assert_eq!(JobLimits::new(1, excess), Err(ConfigError::InvalidJobLimits));
+            assert_eq!(
+                JobLimits::new(1, excess),
+                Err(ConfigError::InvalidJobLimits)
+            );
         }
     }
 

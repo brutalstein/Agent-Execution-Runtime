@@ -276,8 +276,8 @@ fn relative_executable_path_is_refused() {
 fn active_process_quota_has_positive_and_negative_controls() {
     for (limit, expected) in [(2, "allowed"), (1, "denied")] {
         let workspace = Workspace::new();
-        let backend = backend(&workspace)
-            .with_job_limits(JobLimits::new(limit, 512 * 1024 * 1024).unwrap());
+        let backend =
+            backend(&workspace).with_job_limits(JobLimits::new(limit, 512 * 1024 * 1024).unwrap());
         let result = Runtime::new(backend, policy())
             .execute(
                 request(&["process-quota"], 10_000, 256),
@@ -296,8 +296,8 @@ fn active_process_quota_has_positive_and_negative_controls() {
 fn committed_memory_quota_has_positive_and_negative_controls() {
     for (mib, expected) in [(512, "allowed"), (64, "denied")] {
         let workspace = Workspace::new();
-        let backend = backend(&workspace)
-            .with_job_limits(JobLimits::new(4, mib * 1024 * 1024).unwrap());
+        let backend =
+            backend(&workspace).with_job_limits(JobLimits::new(4, mib * 1024 * 1024).unwrap());
         let result = Runtime::new(backend, policy())
             .execute(
                 request(&["memory-quota"], 10_000, 256),
@@ -333,21 +333,28 @@ fn root_and_descendant_are_independently_observed_terminated() {
                 assert!(Instant::now() < until, "fixture never published live PIDs");
                 thread::sleep(Duration::from_millis(5));
             };
-            let pids: Vec<u32> = record.split_whitespace()
+            let pids: Vec<u32> = record
+                .split_whitespace()
                 .map(|s| s.parse().unwrap())
                 .collect();
             assert_eq!(pids.len(), 2);
             assert_ne!(pids[0], pids[1]);
-            let handles: Vec<OwnedHandle> = pids.into_iter().map(|pid| {
-                // SAFETY: synchronize-only handle to a live test fixture.
-                let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-                assert!(!handle.is_null());
-                // SAFETY: OpenProcess returned a fresh owned handle.
-                let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-                // SAFETY: live handle and zero-duration wait.
-                assert_eq!(unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) }, WAIT_TIMEOUT);
-                handle
-            }).collect();
+            let handles: Vec<OwnedHandle> = pids
+                .into_iter()
+                .map(|pid| {
+                    // SAFETY: synchronize-only handle to a live test fixture.
+                    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+                    assert!(!handle.is_null());
+                    // SAFETY: OpenProcess returned a fresh owned handle.
+                    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+                    // SAFETY: live handle and zero-duration wait.
+                    assert_eq!(
+                        unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) },
+                        WAIT_TIMEOUT
+                    );
+                    handle
+                })
+                .collect();
             if cancel {
                 observer_token.cancel();
             } else {
@@ -360,7 +367,10 @@ fn root_and_descendant_are_independently_observed_terminated() {
             .unwrap();
         let handles = observer.join().unwrap();
         if cancel {
-            assert_eq!(result.outcome(), Outcome::Terminated(Termination::Cancelled));
+            assert_eq!(
+                result.outcome(),
+                Outcome::Terminated(Termination::Cancelled)
+            );
         } else {
             assert!(result.outcome().exited_zero(), "{result:?}");
         }
@@ -368,7 +378,10 @@ fn root_and_descendant_are_independently_observed_terminated() {
         for handle in handles {
             // SAFETY: independently retained handles prevent PID reuse;
             // zero-duration wait requires no extra cleanup grace.
-            assert_eq!(unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) }, WAIT_OBJECT_0);
+            assert_eq!(
+                unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) },
+                WAIT_OBJECT_0
+            );
         }
     }
 }
@@ -389,6 +402,9 @@ fn removed_executable_reports_known_nonexecution() {
     let result = Runtime::new(configured, policy())
         .execute(request(&["exit"], 1000, 64), &CancellationToken::default())
         .unwrap();
-    assert_eq!(result.outcome(), Outcome::NotStarted(NotStarted::SpawnFailed));
+    assert_eq!(
+        result.outcome(),
+        Outcome::NotStarted(NotStarted::SpawnFailed)
+    );
     assert!(matches!(result.output(), Output::Unavailable));
 }
