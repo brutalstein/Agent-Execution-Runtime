@@ -45,6 +45,14 @@ Gate: positive control exposing synthetic host file/socket descriptors,
 negative AER tests, unchanged parent state, injected unavailable-kernel
 error and full platform CI. macOS inheritance remains a separate gate.
 
+## Phase 2b: Darwin ambient descriptor boundary (candidate)
+
+Native posix_spawn with CLOEXEC_DEFAULT, session creation, explicit
+standard streams and child-only cwd, direct-child wait ownership.
+Gate: unchanged complete matrix, real file/socket negative tests on
+both Unix platforms, session identity and removed-cwd regressions.
+No generic IPC or filesystem sandbox claim.
+
 ## Phase 2: verified isolation and portability
 
 Evaluate OS-native and existing sandbox backends. Verify required read/write/network restrictions and lifecycle behavior for each platform, including symlink/junction escape and network bypass tests. Gate: reject unsupported restrictions and pass negative tests; declare limitations and supported environments precisely.

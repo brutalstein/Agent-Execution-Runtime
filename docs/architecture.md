@@ -52,3 +52,12 @@ lowered below already-open descriptors. Mark CLOEXEC in the forked
 child, preserving the internal spawn-error channel. Require Linux
 5.11+; refuse launch when unsupported. Darwin requires a separate
 native launch design, not an unverified portability fallback.
+
+## ADR-0011: Darwin native spawn boundary
+
+Use a dedicated private Darwin launcher with public spawn flags,
+explicit child cwd and standard streams, RAII attributes/actions
+and direct-child waitpid ownership. Preserve the shared supervisor
+and Linux fork/exec path; do not enumerate parent descriptors or
+temporarily mutate parent cwd. No insecure fallback. Require the
+existing CI target macOS 15 and native descriptor/launch regressions.

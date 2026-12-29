@@ -363,3 +363,45 @@ fn cancelling_one_group_does_not_interrupt_an_independent_group() {
         assert!(capture(&second_result).is_lossless());
     });
 }
+
+#[test]
+fn native_child_is_its_own_session_and_group_leader() {
+    let result = run(&["session"], 10_000, 64);
+    assert!(result.outcome().exited_zero(), "{result:?}");
+    assert_eq!(capture(&result).stdout(), b"own-session\n");
+    assert!(capture(&result).is_lossless());
+}
+
+#[test]
+fn removed_working_directory_refuses_launch_and_keeps_runtime_usable() {
+    let workspace = Workspace::new();
+    let cwd = workspace.0.join("removable-cwd");
+    fs::create_dir(&cwd).unwrap();
+    let config = UnixBackend::new(
+        "fixture".into(),
+        PathBuf::from(env!("CARGO_BIN_EXE_aer-unix-fixture")),
+        cwd.clone(),
+        vec![],
+    )
+    .unwrap();
+    // Remove the canonical directory after configuration so the actual
+    // platform launch path, not constructor validation, sees the error.
+    let canonical = fs::canonicalize(&cwd).unwrap();
+    fs::remove_dir(&cwd).unwrap();
+    let mut runtime = Runtime::new(config, policy());
+    let token = CancellationToken::default();
+    let result = runtime
+        .execute(request(&["argv", "not-started"], 10_000, 64), &token)
+        .unwrap();
+    assert_eq!(
+        result.outcome(),
+        Outcome::NotStarted(NotStarted::SpawnFailed)
+    );
+    assert!(matches!(result.output(), Output::Unavailable));
+    fs::create_dir(&canonical).unwrap();
+    let result = runtime
+        .execute(request(&["session"], 10_000, 64), &token)
+        .unwrap();
+    assert!(result.outcome().exited_zero(), "{result:?}");
+    assert_eq!(capture(&result).stdout(), b"own-session\n");
+}

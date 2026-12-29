@@ -23,8 +23,13 @@ close-on-exec in the forked child and refuses launch on boundary failure.
 It requires Linux 5.11+ and permission to use close_range. The parent
 descriptor inventory regression alone is not evidence of inheritance
 restriction; separate native positive/negative tests are required.
-The macOS backend still relies on the embedding host to mark unrelated
-descriptors close-on-exec. Trusted hosts must not create new inheritable
-descriptors in asynchronous child-side handlers after the boundary.
-Do not expose either trusted-local backend to untrusted callers.
-Descriptor hygiene does not provide filesystem, network or IPC isolation.
+The Darwin Phase 2b candidate replaces the previous ambient inheritance
+path with posix_spawn CLOEXEC_DEFAULT, explicit stream actions and
+session creation. Native negative tests are mandatory before claiming
+the candidate verified. Linux trusted hosts must not create new
+inheritable descriptors in asynchronous child-side handlers after
+the boundary. All hosts must maintain exclusive child wait ownership,
+trusted executables and directories, and safe descriptor ownership.
+Neither boundary provides filesystem, network, Mach-port/IPC or
+credential isolation. Do not expose trusted-local execution to
+untrusted callers.

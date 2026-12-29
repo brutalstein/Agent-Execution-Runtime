@@ -62,7 +62,6 @@ fn main() -> std::io::Result<()> {
             println!("independent");
             Ok(())
         }
-        #[cfg(target_os = "linux")]
         Some("fd-probe") => {
             for arg in args {
                 let fd: libc::c_int = arg.parse().unwrap();
@@ -77,6 +76,15 @@ fn main() -> std::io::Result<()> {
                     println!("open");
                 }
             }
+            Ok(())
+        }
+        Some("session") => {
+            // SAFETY: read-only queries about this fixture's own process.
+            let (pid, sid, group) = unsafe { (libc::getpid(), libc::getsid(0), libc::getpgrp()) };
+            assert!(pid > 1);
+            assert_eq!(sid, pid);
+            assert_eq!(group, pid);
+            println!("own-session");
             Ok(())
         }
         Some("signal") => {

@@ -2,7 +2,7 @@
 
 Linux and macOS native, trusted-local only. Unlike Windows Job Objects, a Unix process group is not a strong process-tree containment primitive. Descendants can leave the group or create sessions. This backend declares cooperative_process_group, not process_tree_cleanup, and admission requires a separate operator grant plus TrustedLocal. It cannot enforce filesystem isolation or network denial.
 
-The operator approves one canonical absolute native ELF/Mach-O executable, cwd and explicit environment; these paths and executable contents must remain trusted. Header recognition is not full executable integrity validation. The post-fork pre-exec closure uses async-signal-safe setsid and execve with preallocated, immutable NUL-terminated arrays. No execvp ENOEXEC shell fallback. A kernel-recognized interpreter or a file replaced by the trusted operator is outside the native-image trust guarantee. No agent-chosen executable or env.
+The operator approves one canonical absolute native ELF/Mach-O executable, cwd and explicit environment; these paths and executable contents must remain trusted. Header recognition is not full executable integrity validation. Linux uses a post-fork pre-exec closure with async-signal-safe setsid and execve and preallocated NUL-terminated arrays. The Darwin candidate uses absolute-path posix_spawn, explicit file actions and native session/descriptor flags. No execvp or posix_spawnp shell fallback. A kernel-recognized interpreter or a file replaced by the trusted operator is outside the native-image trust guarantee. No agent-chosen executable or env.
 
 The child is session/group leader. Nonblocking stdout/stderr readers retain bounded chunks under one shared byte budget, including after truncation. Root exit is observed with waitid(WNOWAIT) before reaping so the PID is reserved while signaling the group. No group signal is sent after reaping. An embedding application must exclusively own waits for this child; global SIGCHLD auto-reaping or competing waiters is unsupported. A final signal-zero check must observe ESRCH before confirming cooperative cleanup. Zombie groups or reused IDs may cause conservative Indeterminate; never kill a recycled ID. Native exit code and Unix signal termination are distinct. Root exit observed before cancellation wins the observation race, not an asserted exact exit timestamp.
 
@@ -55,9 +55,8 @@ other remains active until separately released and returns its exact
 output. A native unit regression refuses group signals without owned
 child-wait evidence.
 
-These checks are not a sandbox. See the separate Linux descriptor
-boundary below. macOS still requires a trusted host to mark unrelated
-descriptors close-on-exec. CPU, memory and disk quotas, strong descendant
+These checks are not a sandbox. See the separate Linux and Darwin
+descriptor boundaries below; both need native evidence. CPU, memory and disk quotas, strong descendant
 containment and comprehensive native fault injection remain deferred.
 
 ## Phase 2a: Linux descriptor boundary candidate
@@ -82,11 +81,43 @@ spawn-error path. This boundary is not filesystem isolation, IPC
 isolation, credential isolation or a security sandbox. It does not
 claim that child programs cannot open new descriptors after exec.
 
-Darwin follow-up: investigate a dedicated posix_spawn implementation
-using POSIX_SPAWN_CLOEXEC_DEFAULT, explicit standard-stream actions and
-session creation. Preserve cwd, signal semantics, wait ownership,
-failure reporting and the existing native tests. Do not enable a
-macOS descriptor-boundary claim until negative native tests pass.
+## Phase 2b: Darwin descriptor boundary candidate
+
+Darwin uses direct posix_spawn with POSIX_SPAWN_SETSID (0x0400 from
+Apple's public sys/spawn.h), POSIX_SPAWN_CLOEXEC_DEFAULT and a SIGPIPE
+default reset. The flags are checked on the initialized attribute
+object. The launch uses an explicit child-only cwd action
+(posix_spawn_file_actions_addchdir_np), /dev/null stdin, two owned
+CLOEXEC pipes mapped to stdout/stderr, and explicit closure of the
+temporary writer sources. No process-global cwd or environment
+mutation and no fallback launch. A missing parent standard descriptor
+or non-CLOEXEC pipe causes launch refusal. Parent-side temporary pipes
+use Rust's standard pipe API; unrelated host code must not perform
+unsafe concurrent descriptor mutation or indiscriminate inheriting
+spawns. Other signal masks and ignored dispositions remain host-controlled.
+
+The Darwin child wrapper preserves exclusive wait ownership via
+waitpid; the common WNOWAIT-before-signal and post-reap absence
+checks remain unchanged. No fallible setup is performed after a
+successful spawn before handing the child to the common supervisor.
+Tested deployment target is macOS 15 ARM64 CI; older macOS and Intel
+hosts are not claimed. The _np cwd API is available since macOS 10.15
+and is used to retain compatibility with macOS 15 rather than
+requiring the macOS 26 standard addchdir symbol.
+
+Run the same real file/socket inheritance positive and negative
+controls on Linux and macOS. The control forces ordinary fork/exec,
+then AER must suppress the descriptors eight times with unchanged
+parent flags. Additional native regressions verify actual PID/session/
+group identity, removed cwd failure and runtime reuse; prior malformed
+image, binary output, deadline, cancellation, FD inventory and Darwin
+zombie-group tests remain required. No complete sandbox claim.
+
+Darwin primary references:
+- https://github.com/apple/darwin-xnu/blob/main/bsd/sys/spawn.h
+- https://chromium.googlesource.com/chromium/src/+/main/chrome/updater/mac/launcher_main.c
+- https://docs.rs/libc/0.2.192/x86_64-apple-darwin/libc/
+- https://chromium.googlesource.com/chromium/src/base/+/3a53ce46eae6faf23f97ea5ae20a8f31eb12f8c3
 
 References:
 - https://man7.org/linux/man-pages/man2/close_range.2.html
