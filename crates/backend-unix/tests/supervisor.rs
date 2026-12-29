@@ -317,3 +317,46 @@ fn repeated_short_exits_preserve_status_and_backend_reusability() {
         assert_eq!(capture(&result).stderr(), [254, 0, 13]);
     }
 }
+
+#[test]
+fn cancelling_one_group_does_not_interrupt_an_independent_group() {
+    let first = Workspace::new();
+    let second = Workspace::new();
+    let first_ready = first.0.join("child-ready");
+    let second_ready = second.0.join("child-ready");
+    let second_release = second.0.join("release");
+    let token = CancellationToken::default();
+    let cancel = token.clone();
+    thread::scope(|scope| {
+        let first_worker = scope.spawn(|| {
+            Runtime::new(backend(&first), policy())
+                .execute(request(&["ready-sleep"], 12_000, 64), &token)
+                .unwrap()
+        });
+        let second_worker = scope.spawn(|| {
+            Runtime::new(backend(&second), policy())
+                .execute(
+                    request(&["gate-exit"], 12_000, 64),
+                    &CancellationToken::default(),
+                )
+                .unwrap()
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        while !first_ready.is_file() || !second_ready.is_file() {
+            assert!(Instant::now() < until, "both groups must be running");
+            thread::sleep(Duration::from_millis(5));
+        }
+        cancel.cancel();
+        let first_result = first_worker.join().unwrap();
+        assert_eq!(
+            first_result.outcome(),
+            Outcome::Terminated(Termination::Cancelled)
+        );
+        assert!(!second_worker.is_finished(), "unrelated group was interrupted");
+        fs::write(second_release, b"release").unwrap();
+        let second_result = second_worker.join().unwrap();
+        assert!(second_result.outcome().exited_zero(), "{second_result:?}");
+        assert_eq!(capture(&second_result).stdout(), b"independent\n");
+        assert!(capture(&second_result).is_lossless());
+    });
+}

@@ -430,6 +430,18 @@ mod tests {
     }
 
     #[test]
+    fn missing_wait_ownership_refuses_group_signals() {
+        // Deliberate invalid state: no owned Child. signal_group must
+        // fail its ownership check before calling killpg at all.
+        let root = Root {
+            child: None,
+            pid: libc::pid_t::MAX,
+        };
+        assert!(root.exited_without_reaping().is_err());
+        assert!(root.signal_group().is_err());
+    }
+
+    #[test]
     fn exited_unreaped_group_can_be_verified_without_losing_exit_status() {
         let executable = std::env::current_exe().unwrap();
         let config = UnixBackend::new(

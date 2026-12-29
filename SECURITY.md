@@ -15,3 +15,11 @@ Never claim a complete sandbox for a trusted-local backend. Do not expose truste
 Use locked builds, review dependency updates and pin GitHub Actions to reviewed full commit SHAs. Phase 0 and 1a had no third-party Rust dependencies. Phase 1b pins windows-sys and windows-link for Windows. Phase 1c pins libc for Linux/macOS. Review native unsafe code separately if introduced.
 
 Report suspected vulnerabilities privately to the repository maintainer, preferably through GitHub's private vulnerability reporting if enabled. Do not post exploit details publicly. No security response SLA or supported production version is promised during phase 0.
+
+## Unix descriptor inheritance
+
+The current trusted-local Unix backend relies on the embedding host to
+mark unrelated descriptors close-on-exec. The parent FD inventory tests
+do not verify isolation of inherited child handles. Do not expose this
+backend to untrusted callers or claim a secure descriptor boundary until
+native enforcement and negative tests establish it.

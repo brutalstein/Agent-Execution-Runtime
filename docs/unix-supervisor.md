@@ -39,3 +39,29 @@ The original five tests remain strict and unchanged.
 
 - Failure: https://github.com/brutalstein/Agent-Execution-Runtime/actions/runs/52453291935
 - XNU: https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/kern/kern_sig.c#L1703-L1719
+
+## Unix hardening candidate
+
+A separate single-test process snapshots its open descriptor set using
+/proc/self/fd (Linux) or /dev/fd (macOS), excludes the enumerator's own
+closed descriptor, verifies a positive control with an opened file,
+then checks inventory equality after 32 nonzero exits, 32 known spawn
+failures and four timeouts with proof of launch. This measures parent
+descriptor leakage for these cases, not all native failure paths.
+
+A concurrent test starts two independently configured runtimes, confirms
+both fixture processes have begun, cancels one, and checks that the
+other remains active until separately released and returns its exact
+output. A native unit regression refuses group signals without owned
+child-wait evidence.
+
+These checks are not a sandbox. In particular, the current Unix
+pre-exec path does not close arbitrary non-CLOEXEC descriptors inherited
+from the embedding host. The trusted embedding host must ensure that
+unrelated handles are close-on-exec. Before an untrusted or remote API
+is exposed, implement and verify a fail-closed descriptor inheritance
+boundary (e.g. Linux close_range(CLOSE_RANGE_CLOEXEC), or a verified
+Darwin spawn file-actions/CLOEXEC-default strategy). Do not assume
+process groups, environment clearing, or this parent leak test enforce
+that boundary. CPU, memory and disk quotas, strong descendant
+containment and comprehensive native fault injection remain deferred.

@@ -50,6 +50,18 @@ fn main() -> std::io::Result<()> {
             thread::sleep(Duration::from_secs(30));
             Ok(())
         }
+        Some("gate-exit") => {
+            fs::write("child-ready", b"ready")?;
+            let until = Instant::now() + Duration::from_secs(8);
+            while !std::path::Path::new("release").is_file() {
+                if Instant::now() >= until {
+                    process::exit(9);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            println!("independent");
+            Ok(())
+        }
         Some("signal") => {
             // SAFETY: signal only this test fixture, never another process.
             unsafe { libc::raise(libc::SIGTERM) };
