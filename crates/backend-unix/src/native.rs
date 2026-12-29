@@ -249,7 +249,7 @@ impl<R: Read + AsRawFd> Pipe<R> {
     }
 }
 
-fn wait_for_pipes<R: AsRawFd>(stdout: &Pipe<R>, stderr: &Pipe<R>, max_wait: Duration) {
+fn wait_for_pipes<O: AsRawFd, E: AsRawFd>(stdout: &Pipe<O>, stderr: &Pipe<E>, max_wait: Duration) {
     if max_wait.is_zero() {
         return;
     }
