@@ -119,6 +119,7 @@ pub(crate) fn parse_metrics(
 /// Deterministic, exact-once release guard used to verify that explicit
 /// ownership release prevents duplicate cleanup in `Drop`.
 #[cfg(any(target_os = "linux", test))]
+#[derive(Debug)]
 pub(crate) struct OwnershipToken {
     owned: bool,
 }

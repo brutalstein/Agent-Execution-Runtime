@@ -166,7 +166,7 @@ fn descriptor_boundary() -> io::Result<()> {
 enum LinuxLaunch {
     Spawned(NativeChild),
     Stopped(NotStarted),
-    Failed(io::Error),
+    Failed,
 }
 
 #[cfg(target_os = "linux")]
@@ -177,9 +177,8 @@ fn launch_linux_with_hooks(
     control: &ExecutionControl<'_>,
     hooks: &UnixHooks<'_>,
 ) -> LinuxLaunch {
-    let image = match Image::new(program, request, cgroup) {
-        Ok(image) => image,
-        Err(error) => return LinuxLaunch::Failed(error),
+    let Ok(image) = Image::new(program, request, cgroup) else {
+        return LinuxLaunch::Failed;
     };
     let mut command = Command::new(OsStr::from_bytes(program.executable().as_bytes()));
     command
@@ -207,7 +206,7 @@ fn launch_linux_with_hooks(
     }
     match command.spawn() {
         Ok(child) => LinuxLaunch::Spawned(child),
-        Err(error) => LinuxLaunch::Failed(error),
+        Err(_) => LinuxLaunch::Failed,
     }
 }
 
@@ -520,7 +519,8 @@ struct ResourceScope {
 }
 
 #[cfg(target_os = "linux")]
-enum PrepareFailure {
+enum PrepareOutcome {
+    Ready(ResourceScope, Option<aer_linux_resources::Attachment>),
     Recoverable(ResourceEvidence),
     Unresolved(ResourceEvidence),
 }
@@ -534,42 +534,40 @@ impl ResourceScope {
         }
     }
 
-    fn prepare(
-        config: Option<&ResourceGroupConfig>,
-    ) -> Result<(Self, Option<aer_linux_resources::Attachment>), PrepareFailure> {
+    fn prepare(config: Option<&ResourceGroupConfig>) -> PrepareOutcome {
         let Some(config) = config else {
-            return Ok((Self::none(), None));
+            return PrepareOutcome::Ready(Self::none(), None);
         };
         let limits = to_configured_limits(config);
         let mut group = match aer_linux_resources::Group::create(&config.parent, config.limits) {
             Ok(group) => group,
             Err(error) => {
                 let evidence = ResourceEvidence::configuration_failed(limits);
-                return Err(if error.is_cleanup_unresolved() {
-                    PrepareFailure::Unresolved(evidence)
+                return if error.is_cleanup_unresolved() {
+                    PrepareOutcome::Unresolved(evidence)
                 } else {
-                    PrepareFailure::Recoverable(evidence)
-                });
+                    PrepareOutcome::Recoverable(evidence)
+                };
             }
         };
         let attachment = match group.prepare_attachment() {
             Ok(attachment) => attachment,
             Err(_) => {
                 let evidence = ResourceEvidence::configured(limits, MetricObservation::Unavailable);
-                return Err(if group.remove().is_ok() {
-                    PrepareFailure::Recoverable(evidence)
+                return if group.remove().is_ok() {
+                    PrepareOutcome::Recoverable(evidence)
                 } else {
-                    PrepareFailure::Unresolved(evidence)
-                });
+                    PrepareOutcome::Unresolved(evidence)
+                };
             }
         };
-        Ok((
+        PrepareOutcome::Ready(
             Self {
                 group: Some(group),
                 limits: Some(limits),
             },
             Some(attachment),
-        ))
+        )
     }
 
     fn evidence(&self, observed: MetricObservation) -> ResourceEvidence {
@@ -716,8 +714,8 @@ fn execute_linux_with_hooks(
         );
     }
     let (scope, attachment) = match ResourceScope::prepare(resource_group) {
-        Ok(prepared) => prepared,
-        Err(PrepareFailure::Recoverable(resources)) => {
+        PrepareOutcome::Ready(scope, attachment) => (scope, attachment),
+        PrepareOutcome::Recoverable(resources) => {
             return (
                 BackendOutcome {
                     report: BackendReport::NotStarted(NotStarted::SpawnFailed),
@@ -726,7 +724,7 @@ fn execute_linux_with_hooks(
                 true,
             );
         }
-        Err(PrepareFailure::Unresolved(resources)) => {
+        PrepareOutcome::Unresolved(resources) => {
             return (
                 BackendOutcome {
                     report: BackendReport::Indeterminate {
@@ -789,7 +787,7 @@ fn execute_linux_with_hooks(
                 false,
             );
         }
-        LinuxLaunch::Failed(_) => {
+        LinuxLaunch::Failed => {
             let (resources, clean) = scope.cleanup_after_spawn_failure(hooks.cleanup_grace);
             if clean {
                 return (

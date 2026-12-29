@@ -203,6 +203,7 @@ fn set_verified(directory: &Path, name: &str, value: &str) -> io::Result<()> {
 /// disarms [`Drop`] so no redundant or unsafe removal can follow.
 /// Never pass an untrusted path or give workload code write access to its
 /// own resource policy in an isolation deployment.
+#[derive(Debug)]
 pub struct Group {
     directory: PathBuf,
     attachment_issued: bool,
