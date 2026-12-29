@@ -57,8 +57,9 @@ fn main() {
         "--cwd".to_owned(),
         temp.to_str().unwrap().to_owned(),
     ];
-    #[cfg(windows)]
-    approve_args.push("--with-system-root".to_owned());
+    if cfg!(windows) {
+        approve_args.push("--with-system-root".to_owned());
+    }
     let approved = Command::new(&aer_bin)
         .args(&approve_args)
         .status()

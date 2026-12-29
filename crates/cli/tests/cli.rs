@@ -67,8 +67,9 @@ fn init_and_approve_fixture(dir: &TempDir, alias: &str, cwd: &Path) {
         "--env",
         "AER_CLI_TEST_ENV=explicit-val",
     ];
-    #[cfg(windows)]
-    args.push("--with-system-root");
+    if cfg!(windows) {
+        args.push("--with-system-root");
+    }
     let approved = aer_with_cfg(&cfg, &args);
     assert!(
         approved.status.success(),
@@ -557,8 +558,9 @@ fn concurrent_cli_invocations_and_recoverable_failures_stay_isolated() {
         "--cwd",
         ws.to_str().unwrap(),
     ];
-    #[cfg(windows)]
-    approve_gone.push("--with-system-root");
+    if cfg!(windows) {
+        approve_gone.push("--with-system-root");
+    }
     assert!(aer_with_cfg(&cfg, &approve_gone).status.success());
     fs::remove_file(&gone).unwrap();
 
