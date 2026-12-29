@@ -1,0 +1,71 @@
+{
+  "protocol_version": "phase-4b-v1",
+  "frozen_before_final_evaluation": true,
+  "classification_taxonomy": [
+    "exact_semantic_parity",
+    "equivalent_task_outcome",
+    "feature_specific",
+    "non_equivalent_informational",
+    "unsupported"
+  ],
+  "datasets": {
+    "development_and_profiling": {
+      "name": "large_repo + logs_60k",
+      "generator": "benchmarks/fixtures/generate_fixtures.py",
+      "seed": 42,
+      "large_repo_files": 3501,
+      "logs_60k_lines": 60000
+    },
+    "validation_and_conformance": {
+      "name": "sill_argv_10 + multi_ecosystem_digests + real_git_repo",
+      "ecosystems": ["rust", "python_pytest", "js_ts_jest_tsc", "go_test", "git"]
+    },
+    "final_held_out_evaluation": {
+      "name": "held_out_repo",
+      "generator": "benchmarks/fixtures/generate_fixtures.py",
+      "seed": 42,
+      "files": 1200,
+      "never_used_for_tuning": true
+    }
+  },
+  "sampling_rules": {
+    "micro_operations": {
+      "warmup": 10,
+      "measured_samples": 100,
+      "interleaved_arms": true
+    },
+    "cold_repository_scans": {
+      "measured_samples": 7,
+      "equal_samples_across_arms": true,
+      "fastsh_disk_index_cleared_for_true_cold": true,
+      "separate_true_cold_vs_disk_warm_vs_ram_snapshot_vs_exact_cache": true
+    },
+    "warm_repository_scans": {
+      "warmup": 3,
+      "measured_samples": 30,
+      "interleaved_arms": true
+    },
+    "process_and_rtk_workloads": {
+      "warmup": 3,
+      "measured_samples": 20
+    },
+    "concurrency_scaling": {
+      "sessions": [1, 2, 4, 8, 16],
+      "ops_per_session": 8
+    }
+  },
+  "statistical_reporting": {
+    "metrics": ["min_ms", "median_ms", "p95_ms", "p99_ms", "mean_ms", "stdev_ms", "iqr_ms", "ci95_low_ms", "ci95_high_ms"],
+    "preserve_raw_samples": true,
+    "superiority_margin_pct": 10.0,
+    "task_quality_noninferiority_margin_pct": 0.0
+  },
+  "evidence_tags": [
+    "measured",
+    "reproduced",
+    "estimated",
+    "unsupported",
+    "unavailable",
+    "unverified"
+  ]
+}

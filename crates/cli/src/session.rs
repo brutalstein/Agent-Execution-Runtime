@@ -48,6 +48,19 @@ struct FileFingerprint {
     digest: [u8; 32],
 }
 
+/// Metadata-only fast check window for large executables (mirrors Git's racy-index guard):
+/// if an executable's `(len, modified, created)` and parent directory mtime are unchanged
+/// AND `modified` is strictly older than 2 seconds, skip the 80 KiB SHA-256 re-read on
+/// warm calls. Any metadata change, parent-dir change, or modification within 2 seconds
+/// triggers full SHA-256 verification.
+const EXE_RACY_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExeRecord {
+    fp: FileFingerprint,
+    parent_modified: Option<SystemTime>,
+}
+
 impl FileFingerprint {
     /// Full SHA-256 content fingerprint (used for operator configuration files).
     fn of_full(path: &Path) -> Result<Self, CliError> {
@@ -147,7 +160,7 @@ type PlatformBackend = aer_backend_unix::UnixBackend;
 struct SessionSnapshot {
     config_fingerprint: Option<FileFingerprint>,
     config_digest_hex: Arc<str>,
-    exe_fingerprints: BTreeMap<String, Option<FileFingerprint>>,
+    exe_fingerprints: BTreeMap<String, Option<ExeRecord>>,
     config: OperatorConfig,
     policy: OperatorPolicy,
     workspace_guard: Option<Arc<WorkspaceGuard>>,
@@ -187,10 +200,18 @@ impl SessionSnapshot {
             .programs
             .iter()
             .map(|(alias, prog)| {
-                (
-                    alias.clone(),
-                    FileFingerprint::of_executable_optional(&prog.executable),
-                )
+                let rec = FileFingerprint::of_executable_optional(&prog.executable).map(|fp| {
+                    let parent_modified = prog
+                        .executable
+                        .parent()
+                        .and_then(|p| std::fs::metadata(p).ok())
+                        .and_then(|m| m.modified().ok());
+                    ExeRecord {
+                        fp,
+                        parent_modified,
+                    }
+                });
+                (alias.clone(), rec)
             })
             .collect();
 
@@ -225,9 +246,39 @@ impl SessionSnapshot {
         let Some(prog) = self.config.programs.get(alias) else {
             return false;
         };
-        let expected = self.exe_fingerprints.get(alias).copied().flatten();
+        let Some(expected) = self.exe_fingerprints.get(alias).copied().flatten() else {
+            return false;
+        };
+        // Fast metadata + racy-window check avoids re-reading 80 KiB + SHA-256
+        // of unchanged executables on every warm call while preserving full SHA-256
+        // verification on any metadata change, parent-directory change, or recent write.
+        if let Ok(meta) = std::fs::metadata(&prog.executable) {
+            let cur_len = meta.len();
+            let cur_mod = meta.modified().ok();
+            let cur_cre = meta.created().ok();
+            let cur_parent_mod = prog
+                .executable
+                .parent()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .and_then(|m| m.modified().ok());
+            let is_racy = match cur_mod {
+                None => true,
+                Some(m) => match SystemTime::now().duration_since(m) {
+                    Ok(age) => age <= EXE_RACY_WINDOW,
+                    Err(_) => true,
+                },
+            };
+            if !is_racy
+                && cur_len == expected.fp.len
+                && cur_mod == expected.fp.modified
+                && cur_cre == expected.fp.created
+                && cur_parent_mod == expected.parent_modified
+            {
+                return true;
+            }
+        }
         let current = FileFingerprint::of_executable_optional(&prog.executable);
-        expected.is_some() && expected == current
+        current == Some(expected.fp)
     }
 }
 

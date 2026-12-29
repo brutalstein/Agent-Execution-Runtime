@@ -486,6 +486,31 @@ fn compact_lossless(input: &str) -> String {
     out
 }
 
+fn find_subcommand<'a>(args: &'a [String], candidates: &[&str]) -> Option<&'a str> {
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--manifest-path" | "-p" | "--package"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        if candidates.iter().any(|c| arg.eq_ignore_ascii_case(c)) {
+            return Some(arg.as_str());
+        }
+        return Some(arg.as_str());
+    }
+    None
+}
+
 fn select_and_digest(
     program: &str,
     args: &[String],
@@ -493,7 +518,11 @@ fn select_and_digest(
     exit_code: Option<i32>,
 ) -> (&'static str, String, Option<StructuredDiagnostics>) {
     let prog = program.to_ascii_lowercase();
-    let sub = args.first().map(|s| s.to_ascii_lowercase());
+    let sub = find_subcommand(
+        args,
+        &["status", "diff", "log", "test", "build", "check", "clippy"],
+    )
+    .map(str::to_ascii_lowercase);
 
     if prog == "git" {
         match sub.as_deref() {
@@ -512,14 +541,229 @@ fn select_and_digest(
             _ => {}
         }
     }
-    if matches!(prog.as_str(), "pytest" | "jest" | "vitest")
-        || (prog == "go" && sub.as_deref() == Some("test"))
-        || (matches!(prog.as_str(), "npm" | "pnpm" | "yarn") && sub.as_deref() == Some("test"))
+    if prog == "pytest"
+        || (matches!(prog.as_str(), "python" | "python3" | "py")
+            && args
+                .windows(2)
+                .any(|w| w[0] == "-m" && w[1].eq_ignore_ascii_case("pytest")))
     {
-        return digest_generic_test(text, exit_code);
+        return digest_pytest(text, exit_code);
+    }
+    if matches!(prog.as_str(), "jest" | "vitest" | "tsc")
+        || (matches!(prog.as_str(), "npm" | "pnpm" | "yarn" | "npx")
+            && args.iter().any(|a| {
+                matches!(
+                    a.to_ascii_lowercase().as_str(),
+                    "test" | "vitest" | "jest" | "tsc" | "typecheck"
+                )
+            }))
+    {
+        return digest_js_ts(text, exit_code);
+    }
+    if prog == "go" && matches!(sub.as_deref(), Some("test") | Some("build") | Some("vet")) {
+        return digest_go(text, exit_code);
     }
 
     digest_generic_log(text, exit_code)
+}
+
+fn digest_pytest(
+    text: &str,
+    exit_code: Option<i32>,
+) -> (&'static str, String, Option<StructuredDiagnostics>) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut failed_headers = Vec::new();
+    let mut failure_details = Vec::new();
+    let mut summary_line = None::<String>;
+    let mut in_failures = false;
+
+    for line in &lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with("=== FAILURES ===") || trimmed.starts_with("=== ERRORS ===") {
+            in_failures = true;
+            continue;
+        }
+        if trimmed.starts_with("=== short test summary info ===") {
+            in_failures = false;
+            continue;
+        }
+        if (trimmed.starts_with("===") && trimmed.ends_with("==="))
+            && (trimmed.contains(" passed")
+                || trimmed.contains(" failed")
+                || trimmed.contains(" error"))
+        {
+            summary_line = Some(trimmed.trim_matches('=').trim().to_owned());
+            in_failures = false;
+            continue;
+        }
+        if trimmed.starts_with("FAILED ") || trimmed.starts_with("ERROR ") {
+            failed_headers.push(trimmed.to_owned());
+        } else if in_failures
+            && (trimmed.starts_with("___ ")
+                || trimmed.starts_with("E   ")
+                || trimmed.starts_with(">   ")
+                || (trimmed.contains(".py:") && trimmed.contains(": ")))
+            && failure_details.len() < 80
+        {
+            failure_details.push((*line).to_owned());
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "pytest: {} (exit={})\n",
+        summary_line.as_deref().unwrap_or("completed"),
+        exit_code.map_or_else(|| "unknown".into(), |c| c.to_string())
+    ));
+    if !failed_headers.is_empty() {
+        out.push_str("\nfailed tests:\n");
+        for h in failed_headers.iter().take(40) {
+            out.push_str("  ");
+            out.push_str(h);
+            out.push('\n');
+        }
+    }
+    if !failure_details.is_empty() {
+        out.push_str("\nfailure assertions:\n");
+        for d in &failure_details {
+            out.push_str(d);
+            out.push('\n');
+        }
+    }
+
+    let diag = StructuredDiagnostics {
+        kind: "pytest",
+        total_lines: lines.len(),
+        passed: None,
+        failed: Some(failed_headers.len()),
+        ignored: None,
+        errors: failed_headers,
+        warnings: Vec::new(),
+    };
+    ("pytest", out, Some(diag))
+}
+
+fn digest_js_ts(
+    text: &str,
+    exit_code: Option<i32>,
+) -> (&'static str, String, Option<StructuredDiagnostics>) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut errors = Vec::new();
+    let mut kept = Vec::new();
+    let mut in_fail_block = 0usize;
+
+    for line in &lines {
+        let trimmed = line.trim();
+        let is_ts_err = trimmed.contains("error TS");
+        let is_test_fail = trimmed.starts_with("FAIL ")
+            || trimmed.starts_with("● ")
+            || trimmed.starts_with("× ")
+            || trimmed.starts_with("AssertionError")
+            || trimmed.starts_with("Expected:")
+            || trimmed.starts_with("Received:")
+            || trimmed.starts_with("Tests:")
+            || trimmed.starts_with("Test Suites:")
+            || trimmed.starts_with("Test Files ");
+
+        if is_ts_err {
+            errors.push(trimmed.to_owned());
+            if kept.len() < 80 {
+                kept.push((*line).to_owned());
+            }
+        } else if is_test_fail {
+            if trimmed.starts_with("FAIL ")
+                || trimmed.starts_with("● ")
+                || trimmed.starts_with("× ")
+            {
+                errors.push(trimmed.to_owned());
+                in_fail_block = 10;
+            }
+            if kept.len() < 100 {
+                kept.push((*line).to_owned());
+            }
+        } else if in_fail_block > 0 {
+            in_fail_block -= 1;
+            if !trimmed.is_empty() && kept.len() < 100 {
+                kept.push((*line).to_owned());
+            }
+        }
+    }
+
+    if kept.is_empty() {
+        return digest_generic_test(text, exit_code);
+    }
+    let mut out = format!(
+        "js/ts summary: errors={} total_lines={} exit={}\n",
+        errors.len(),
+        lines.len(),
+        exit_code.map_or_else(|| "unknown".into(), |c| c.to_string())
+    );
+    for l in &kept {
+        out.push_str(l);
+        out.push('\n');
+    }
+    let diag = StructuredDiagnostics {
+        kind: "js_ts",
+        total_lines: lines.len(),
+        passed: None,
+        failed: Some(errors.len()),
+        ignored: None,
+        errors,
+        warnings: Vec::new(),
+    };
+    ("js_ts", out, Some(diag))
+}
+
+fn digest_go(
+    text: &str,
+    exit_code: Option<i32>,
+) -> (&'static str, String, Option<StructuredDiagnostics>) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut errors = Vec::new();
+    let mut kept = Vec::new();
+    let mut passed_pkgs = 0usize;
+    let mut failed_pkgs = 0usize;
+
+    for line in &lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with("ok  ") || trimmed.starts_with("ok\t") {
+            passed_pkgs += 1;
+        } else if trimmed.starts_with("FAIL\t")
+            || trimmed.starts_with("FAIL ")
+            || trimmed.starts_with("--- FAIL:")
+            || (trimmed.contains(".go:") && (trimmed.contains(": ") || trimmed.contains("Error")))
+        {
+            if trimmed.starts_with("FAIL\t") || trimmed.starts_with("FAIL ") {
+                failed_pkgs += 1;
+            }
+            if trimmed.starts_with("--- FAIL:") || trimmed.contains(".go:") {
+                errors.push(trimmed.to_owned());
+            }
+            if kept.len() < 100 {
+                kept.push((*line).to_owned());
+            }
+        }
+    }
+
+    let mut out = format!(
+        "go test/build: ok_packages={passed_pkgs} failed_packages={failed_pkgs} diagnostics={} exit={}\n",
+        errors.len(),
+        exit_code.map_or_else(|| "unknown".into(), |c| c.to_string())
+    );
+    for l in &kept {
+        out.push_str(l);
+        out.push('\n');
+    }
+    let diag = StructuredDiagnostics {
+        kind: "go",
+        total_lines: lines.len(),
+        passed: Some(passed_pkgs),
+        failed: Some(failed_pkgs.max(errors.len())),
+        ignored: None,
+        errors,
+        warnings: Vec::new(),
+    };
+    ("go", out, Some(diag))
 }
 
 fn digest_git_status(text: &str) -> (&'static str, String, Option<StructuredDiagnostics>) {

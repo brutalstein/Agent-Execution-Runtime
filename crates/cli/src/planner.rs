@@ -13,7 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 
-use crate::{cache::CacheStatus, context_engine::OutputMode};
+use crate::{
+    cache::{CacheGuarantee, CacheStatus},
+    context_engine::OutputMode,
+};
 
 /// Execution strategy selected deterministically by the adaptive planner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -47,6 +50,7 @@ pub struct PlanDecision {
     pub reason: &'static str,
     pub cache_eligible: bool,
     pub cache_status: CacheStatus,
+    pub consistency_guarantee: CacheGuarantee,
 }
 
 /// Privacy-preserving local telemetry snapshot (counters and durations only).
@@ -165,20 +169,32 @@ pub fn default_output_mode_from_env() -> OutputMode {
         .unwrap_or(OutputMode::Exact)
 }
 
-/// Select the deterministic strategy for a native operation given cache outcome.
-pub fn plan_native_decision(cache_eligible: bool, cache_status: CacheStatus) -> PlanDecision {
+/// Select the deterministic strategy for a native operation given cache outcome
+/// and the verified consistency guarantee actually achieved.
+pub fn plan_native_decision(
+    cache_eligible: bool,
+    cache_status: CacheStatus,
+    consistency_guarantee: CacheGuarantee,
+) -> PlanDecision {
     match cache_status {
         CacheStatus::Hit | CacheStatus::CoalescedHit => PlanDecision {
             strategy: ExecutionStrategy::CachedNativeReadOnly,
-            reason: "verified_fresh_readonly_cache_hit",
+            reason: match consistency_guarantee {
+                CacheGuarantee::StrictlyValidated => "strictly_validated_readonly_cache_hit",
+                CacheGuarantee::ImmutableSnapshot => "immutable_snapshot_cache_hit",
+                CacheGuarantee::WatcherAssistedEventual => "watcher_assisted_readonly_cache_hit",
+                CacheGuarantee::UncachedFresh => "authorized_in_process_native_op",
+            },
             cache_eligible,
             cache_status,
+            consistency_guarantee,
         },
         _ => PlanDecision {
             strategy: ExecutionStrategy::InProcessNative,
             reason: "authorized_in_process_native_op",
             cache_eligible,
             cache_status,
+            consistency_guarantee,
         },
     }
 }
@@ -191,6 +207,7 @@ pub fn plan_process_decision(warm_hit: bool) -> PlanDecision {
             reason: "warm_session_backend_reuse_with_fresh_os_container",
             cache_eligible: false,
             cache_status: CacheStatus::Bypassed,
+            consistency_guarantee: CacheGuarantee::UncachedFresh,
         }
     } else {
         PlanDecision {
@@ -198,6 +215,7 @@ pub fn plan_process_decision(warm_hit: bool) -> PlanDecision {
             reason: "direct_supervised_native_process",
             cache_eligible: false,
             cache_status: CacheStatus::Bypassed,
+            consistency_guarantee: CacheGuarantee::UncachedFresh,
         }
     }
 }

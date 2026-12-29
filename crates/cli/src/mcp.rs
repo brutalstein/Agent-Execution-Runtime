@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    cache::{AdaptiveCache, DEFAULT_MAX_CACHE_BYTES},
+    cache::{AdaptiveCache, CacheConsistencyMode, DEFAULT_MAX_CACHE_BYTES},
     config::{ResolvedConfigPath, resolve_config_path},
     context_engine::{OutputMode, OutputRetentionStore, process_output},
     diagnostics::run_doctor,
@@ -500,9 +500,13 @@ pub fn serve_streams<R: BufRead + Send + 'static, W: Write + Send + 'static>(
         }
     }
 
-    // Disconnect / shutdown cleanup: cancel all in-flight operations and join
-    // every pooled worker so native Job Objects and cgroups terminate cleanly before exit.
-    if let Ok(map) = in_flight.lock() {
+    // Disconnect / shutdown cleanup: cancel in-flight operations on explicit
+    // shutdown (Ctrl+C / signal), and join every pooled worker so native Job
+    // Objects and cgroups terminate cleanly before exit. On graceful stdin EOF,
+    // allow already-accepted queued requests to drain cleanly before exiting.
+    if shutdown.is_cancelled()
+        && let Ok(map) = in_flight.lock()
+    {
         for token in map.values() {
             token.cancel();
         }
@@ -749,6 +753,10 @@ fn tool_native_definition() -> Value {
     props.insert(
         "stream".into(),
         json!({ "type": "string", "enum": ["stdout", "stderr", "combined"] }),
+    );
+    props.insert(
+        "consistency".into(),
+        json!({ "type": "string", "enum": ["strict", "watcher_assisted", "bypass"] }),
     );
     for key in ["patterns", "extensions"] {
         props.insert(
@@ -1207,6 +1215,18 @@ fn dispatch_native_tool(
     }
 
     let fresh = obj.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+    let consistency = if fresh {
+        CacheConsistencyMode::Bypass
+    } else if let Some(raw_c) = obj.get("consistency").and_then(Value::as_str) {
+        CacheConsistencyMode::parse(raw_c).ok_or_else(|| {
+            (
+                JSONRPC_INVALID_PARAMS,
+                format!("unsupported `consistency` value `{raw_c}` (expected strict, watcher_assisted, or bypass)"),
+            )
+        })?
+    } else {
+        state.cache.default_consistency()
+    };
     let timeout_ms = obj
         .get("timeout_ms")
         .and_then(Value::as_u64)
@@ -1221,6 +1241,7 @@ fn dispatch_native_tool(
     // Strip transport-level fields before deserializing the typed NativeOp.
     let mut op_obj = obj.clone();
     op_obj.remove("fresh");
+    op_obj.remove("consistency");
     op_obj.remove("timeout_ms");
     op_obj.remove("max_output_bytes");
     op_obj.remove("output_ref");
@@ -1252,6 +1273,7 @@ fn dispatch_native_tool(
         timeout_ms,
         max_output_bytes,
         fresh,
+        consistency,
         config_digest: config_digest.to_string(),
     };
 
@@ -1311,6 +1333,10 @@ fn run_one_tool_exec(
     };
     match state.session.execute(exec_req, token) {
         Ok(sr) => {
+            // An external subprocess may mutate files inside authorized workspaces.
+            // Invalidate watcher-backed caches synchronously before returning so an
+            // immediate follow-up `aer_native` query never races with OS watcher lag.
+            state.cache.invalidate_all_workspaces();
             let ok = sr.receipt.outcome().exited_zero();
             let decision = plan_process_decision(sr.warm_backend_hit);
             state.telemetry.record_strategy(

@@ -15,7 +15,7 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::Read,
     path::{Path, PathBuf},
     sync::{
@@ -28,13 +28,17 @@ use std::{
 use aer_runtime::CancellationToken;
 use aho_corasick::{AhoCorasickBuilder, MatchKind};
 use ignore::WalkBuilder;
-use memchr::{memchr, memchr_iter};
-use regex::RegexBuilder;
+use memchr::{memchr, memchr_iter, memrchr};
+use regex::{RegexBuilder, bytes::RegexBuilder as BytesRegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    cache::{AdaptiveCache, CacheKey, CacheStatus},
+    cache::{
+        AdaptiveCache, CacheConsistencyMode, CacheGuarantee, CacheKey, CacheStatus, FileStamp,
+        MAX_SEARCH_SNAPSHOT_TOTAL_BYTES, MAX_SNAPSHOT_FILE_BYTES, SearchSnapshotKey,
+        SnapshotFileEntry, WorkspaceSearchSnapshot, compute_trigram_mask,
+    },
     error::{CliError, ErrorCategory},
     planner::{PlanDecision, plan_native_decision},
 };
@@ -47,8 +51,104 @@ pub const DEFAULT_NATIVE_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub const HARD_NATIVE_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 /// Default timeout for native operations (15 seconds).
 pub const DEFAULT_NATIVE_TIMEOUT_MS: u64 = 15_000;
-/// Maximum parallel walker threads for multi-file native operations.
+/// Maximum parallel walker threads for multi-file native operations on Unix.
+#[cfg(not(windows))]
 const MAX_WALK_THREADS: usize = 16;
+/// Optimal parallel walker ceiling on Windows NTFS (avoids kernel CreateFile lock contention).
+#[cfg(windows)]
+const MAX_WIN_WALK_THREADS: usize = 8;
+/// Maximum patterns accepted in a single `search_text` call.
+pub const MAX_SEARCH_PATTERNS: usize = 256;
+/// Maximum regex compilation memory budget (4 MiB).
+const MAX_REGEX_BYTES: usize = 4 * 1024 * 1024;
+/// Hard ceiling on collected paths during a single `find_files` walk to bound RAM.
+const MAX_COLLECTED_PATHS: usize = 100_000;
+/// Hard ceiling on distinct frequency keys aggregated in `log_query` to bound RAM.
+const MAX_LOG_DISTINCT_KEYS: usize = 100_000;
+
+fn optimal_walk_threads() -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    #[cfg(windows)]
+    {
+        cpus.clamp(2, MAX_WIN_WALK_THREADS)
+    }
+    #[cfg(not(windows))]
+    {
+        cpus.clamp(2, MAX_WALK_THREADS)
+    }
+}
+
+fn open_sequential(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_SEQUENTIAL_SCAN (0x0800_0000): safe std API hint for sequential scans.
+        opts.custom_flags(0x0800_0000);
+    }
+    opts.open(path)
+}
+
+/// Read up to `MAX_NATIVE_FILE_BYTES` into `scratch`. When `hint_len` is known
+/// (e.g. from zero-syscall `DirEntry::metadata()` on Windows `WIN32_FIND_DATAW`),
+/// issues a single `ReadFile` syscall instead of `read_to_end()`'s extra EOF probe.
+/// Returns `Ok(Some(n))` on success, `Ok(None)` if empty or exceeding `MAX_NATIVE_FILE_BYTES`.
+fn read_sized_into_scratch(
+    path: &Path,
+    hint_len: Option<u64>,
+    scratch: &mut Vec<u8>,
+) -> std::io::Result<Option<usize>> {
+    if let Some(len) = hint_len
+        && (len == 0 || len > MAX_NATIVE_FILE_BYTES)
+    {
+        return Ok(None);
+    }
+    let mut file = open_sequential(path)?;
+    scratch.clear();
+    if let Some(len) = hint_len {
+        let target = len as usize;
+        // Allocate `target + 1` so we detect files that grew concurrently in 1 read.
+        scratch.resize(target + 1, 0);
+        let mut filled = 0usize;
+        loop {
+            let n = file.read(&mut scratch[filled..])?;
+            if n == 0 {
+                scratch.truncate(filled);
+                return Ok((filled > 0).then_some(filled));
+            }
+            filled += n;
+            if filled <= target {
+                if filled == target {
+                    // Exact match to OS-reported size: single-syscall fast path!
+                    scratch.truncate(filled);
+                    return Ok(Some(filled));
+                }
+                continue;
+            }
+            // File grew past `hint_len`: continue safely up to MAX_NATIVE_FILE_BYTES + 1.
+            let remaining_cap = (MAX_NATIVE_FILE_BYTES as usize)
+                .saturating_add(1)
+                .saturating_sub(filled);
+            if remaining_cap == 0 {
+                return Ok(None);
+            }
+            let extra = file.take(remaining_cap as u64).read_to_end(scratch)?;
+            let total = filled + extra;
+            if total == 0 || (total as u64) > MAX_NATIVE_FILE_BYTES {
+                return Ok(None);
+            }
+            return Ok(Some(total));
+        }
+    }
+    let n = file.take(MAX_NATIVE_FILE_BYTES + 1).read_to_end(scratch)?;
+    if n == 0 || (n as u64) > MAX_NATIVE_FILE_BYTES {
+        return Ok(None);
+    }
+    Ok(Some(n))
+}
 
 /// Explicit capability declaration for each native operation.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -340,6 +440,7 @@ pub struct NativeExecOptions {
     pub timeout_ms: u64,
     pub max_output_bytes: usize,
     pub fresh: bool,
+    pub consistency: CacheConsistencyMode,
     pub config_digest: String,
 }
 
@@ -349,6 +450,7 @@ impl Default for NativeExecOptions {
             timeout_ms: DEFAULT_NATIVE_TIMEOUT_MS,
             max_output_bytes: DEFAULT_NATIVE_MAX_OUTPUT_BYTES,
             fresh: false,
+            consistency: CacheConsistencyMode::from_env(),
             config_digest: String::new(),
         }
     }
@@ -393,8 +495,14 @@ pub fn execute_native_op(
 
     check_control(cancellation, deadline)?;
 
-    let (target_path, workspace_root, single_file_check, extra_deps) =
+    let (target_path, workspace_root, single_file_check, extra_deps, strictly_backed_hint) =
         resolve_op_target(op, guard)?;
+
+    let effective_consistency = if opts.fresh {
+        CacheConsistencyMode::Bypass
+    } else {
+        opts.consistency
+    };
 
     let can_cache = caps.cacheable && cache.is_some();
     if can_cache && let Some(cache) = cache {
@@ -408,36 +516,42 @@ pub fn execute_native_op(
             &params_digest,
             &opts.config_digest,
         );
-        let res = cache.get_or_compute::<_, CliError>(
+        let (bytes, cache_status, guarantee) = cache.get_or_compute_controlled::<_, CliError>(
             key,
-            opts.fresh,
+            effective_consistency,
             single_file_check.as_deref(),
             &extra_deps,
+            strictly_backed_hint,
+            cancellation,
+            deadline,
             || {
-                let payload = run_op_uncached(
+                let (payload, discovered_deps) = run_op_uncached(
                     op,
                     &target_path,
                     &workspace_root,
                     max_output,
                     deadline,
                     cancellation,
+                    Some(cache),
+                    effective_consistency,
+                    &opts.config_digest,
                 )?;
-                serde_json::to_vec(&payload).map_err(|err| {
+                let encoded = serde_json::to_vec(&payload).map_err(|err| {
                     CliError::new(
                         ErrorCategory::IoError,
                         format!("failed to serialize native op cache payload: {err}"),
                     )
-                })
+                })?;
+                Ok((encoded, discovered_deps))
             },
         )?;
-        let (bytes, cache_status) = res;
         let payload: CachedNativePayload = serde_json::from_slice(&bytes).map_err(|err| {
             CliError::new(
                 ErrorCategory::IoError,
                 format!("corrupt native op cache payload: {err}"),
             )
         })?;
-        let decision = plan_native_decision(true, cache_status);
+        let decision = plan_native_decision(true, cache_status, guarantee);
         return Ok(NativeOpReceipt {
             ok: payload.exit_code == 0,
             op: caps.name,
@@ -451,21 +565,25 @@ pub fn execute_native_op(
         });
     }
 
-    let payload = run_op_uncached(
+    let (payload, _) = run_op_uncached(
         op,
         &target_path,
         &workspace_root,
         max_output,
         deadline,
         cancellation,
+        None,
+        CacheConsistencyMode::Bypass,
+        &opts.config_digest,
     )?;
     let decision = plan_native_decision(
         caps.cacheable,
-        if opts.fresh {
+        if effective_consistency == CacheConsistencyMode::Bypass {
             CacheStatus::Bypassed
         } else {
             CacheStatus::Disabled
         },
+        CacheGuarantee::UncachedFresh,
     );
     Ok(NativeOpReceipt {
         ok: payload.exit_code == 0,
@@ -486,19 +604,46 @@ impl From<String> for CliError {
     }
 }
 
+fn collect_ancestor_ignore_deps(target: &Path, workspace_root: &Path) -> Vec<PathBuf> {
+    let mut deps = Vec::new();
+    let mut cur = if target.is_dir() {
+        Some(target)
+    } else {
+        target.parent()
+    };
+    while let Some(dir) = cur {
+        for name in [".gitignore", ".ignore"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                deps.push(candidate);
+            }
+        }
+        let exclude = dir.join(".git").join("info").join("exclude");
+        if exclude.is_file() {
+            deps.push(exclude);
+        }
+        if dir == workspace_root {
+            break;
+        }
+        cur = dir.parent();
+    }
+    deps
+}
+
+#[allow(clippy::type_complexity)]
 fn resolve_op_target(
     op: &NativeOp,
     guard: &WorkspaceGuard,
-) -> Result<(PathBuf, PathBuf, Option<PathBuf>, Vec<PathBuf>), CliError> {
+) -> Result<(PathBuf, PathBuf, Option<PathBuf>, Vec<PathBuf>, bool), CliError> {
     match op {
         NativeOp::Pwd { cwd } => {
             let (p, ws) = guard.authorize_path(cwd.as_deref().map(Path::new), None)?;
-            Ok((p, ws, None, Vec::new()))
+            Ok((p, ws, None, Vec::new(), false))
         }
         NativeOp::PathInfo { path, cwd } => {
             let (p, ws) =
                 guard.authorize_path(cwd.as_deref().map(Path::new), Some(Path::new(path)))?;
-            Ok((p, ws, None, Vec::new()))
+            Ok((p, ws, None, Vec::new(), false))
         }
         NativeOp::Stat { path, cwd }
         | NativeOp::ReadFile { path, cwd, .. }
@@ -506,10 +651,18 @@ fn resolve_op_target(
             let (p, ws) =
                 guard.authorize_path(cwd.as_deref().map(Path::new), Some(Path::new(path)))?;
             let single = p.is_file().then(|| p.clone());
-            Ok((p, ws, single, Vec::new()))
+            Ok((p, ws, single, Vec::new(), true))
         }
-        NativeOp::ListDir { path, cwd, .. }
-        | NativeOp::FindFiles { path, cwd, .. }
+        NativeOp::ListDir { path, cwd, .. } => {
+            let (p, ws) = guard.authorize_path(
+                cwd.as_deref().map(Path::new),
+                path.as_deref().map(Path::new),
+            )?;
+            // Tracking target directory's OS FileStamp gives immediate zero-sleep
+            // strict validation on create/delete/rename inside that directory.
+            Ok((p.clone(), ws, Some(p), Vec::new(), true))
+        }
+        NativeOp::FindFiles { path, cwd, .. }
         | NativeOp::SearchText { path, cwd, .. }
         | NativeOp::CountLines { path, cwd, .. }
         | NativeOp::LogQuery { path, cwd, .. } => {
@@ -517,22 +670,35 @@ fn resolve_op_target(
                 cwd.as_deref().map(Path::new),
                 path.as_deref().map(Path::new),
             )?;
-            let single = p.is_file().then(|| p.clone());
-            let mut deps = Vec::new();
-            let gi = ws.join(".gitignore");
-            if gi.is_file() {
-                deps.push(gi);
-            }
-            Ok((p, ws, single, deps))
+            let is_file = p.is_file();
+            let single = is_file.then(|| p.clone());
+            let deps = collect_ancestor_ignore_deps(&p, &ws);
+            Ok((p, ws, single, deps, is_file))
         }
         NativeOp::RepoInspect { cwd } => {
             let (p, ws) = guard.authorize_path(cwd.as_deref().map(Path::new), None)?;
             let mut deps = Vec::new();
             if let Some(git_dir) = find_git_dir(&p, &ws) {
-                deps.push(git_dir.join("HEAD"));
+                let head_path = git_dir.join("HEAD");
+                if let Ok(head_raw) = fs::read_to_string(&head_path)
+                    && let Some(ref_name) = head_raw.trim().strip_prefix("ref:")
+                {
+                    let ref_rel = ref_name.trim();
+                    let loose = git_dir.join(ref_rel);
+                    deps.push(loose);
+                    if let Some(common) = resolve_git_commondir(&git_dir, &ws) {
+                        deps.push(common.join(ref_rel));
+                        deps.push(common.join("packed-refs"));
+                    }
+                }
+                deps.push(head_path);
                 deps.push(git_dir.join("packed-refs"));
+                let commondir = git_dir.join("commondir");
+                if commondir.is_file() {
+                    deps.push(commondir);
+                }
             }
-            Ok((p, ws, None, deps))
+            Ok((p, ws, None, deps, true))
         }
     }
 }
@@ -618,22 +784,35 @@ fn read_bounded_file(path: &Path) -> Result<Vec<u8>, CliError> {
             ),
         ));
     }
-    let mut file = File::open(path).map_err(|err| {
+    let file = open_sequential(path).map_err(|err| {
         CliError::new(
             ErrorCategory::IoError,
             format!("failed to open {}: {err}", path.display()),
         )
     })?;
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    file.read_to_end(&mut buf).map_err(|err| {
-        CliError::new(
-            ErrorCategory::IoError,
-            format!("failed to read {}: {err}", path.display()),
-        )
-    })?;
+    // Strictly cap reads even if the file grows concurrently after stat().
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(256 * 1024));
+    file.take(MAX_NATIVE_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            CliError::new(
+                ErrorCategory::IoError,
+                format!("failed to read {}: {err}", path.display()),
+            )
+        })?;
+    if (buf.len() as u64) > MAX_NATIVE_FILE_BYTES {
+        return Err(CliError::new(
+            ErrorCategory::InvalidRequest,
+            format!(
+                "file {} grew past native read limit ({MAX_NATIVE_FILE_BYTES} bytes) during read",
+                path.display()
+            ),
+        ));
+    }
     Ok(buf)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_op_uncached(
     op: &NativeOp,
     target: &Path,
@@ -641,36 +820,45 @@ fn run_op_uncached(
     max_output: usize,
     deadline: Instant,
     cancellation: &CancellationToken,
-) -> Result<CachedNativePayload, CliError> {
+    cache: Option<&AdaptiveCache>,
+    consistency: CacheConsistencyMode,
+    config_digest: &str,
+) -> Result<(CachedNativePayload, Vec<PathBuf>), CliError> {
     match op {
-        NativeOp::Pwd { .. } => Ok(CachedNativePayload {
-            files_scanned: 0,
-            bytes_read: 0,
-            truncated: false,
-            exit_code: 0,
-            data: json!({
-                "cwd": strip_verbatim(target),
-                "workspace_root": strip_verbatim(workspace_root),
-            }),
-        }),
-        NativeOp::PathInfo { .. } => {
-            let meta = fs::metadata(target).ok();
-            Ok(CachedNativePayload {
-                files_scanned: 1,
+        NativeOp::Pwd { .. } => Ok((
+            CachedNativePayload {
+                files_scanned: 0,
                 bytes_read: 0,
                 truncated: false,
                 exit_code: 0,
                 data: json!({
-                    "path": strip_verbatim(target),
-                    "relative": rel_display(target, workspace_root),
-                    "basename": target.file_name().and_then(|n| n.to_str()),
-                    "dirname": target.parent().map(strip_verbatim),
-                    "extension": target.extension().and_then(|e| e.to_str()),
-                    "exists": meta.is_some(),
-                    "is_file": meta.as_ref().is_some_and(|m| m.is_file()),
-                    "is_dir": meta.as_ref().is_some_and(|m| m.is_dir()),
+                    "cwd": strip_verbatim(target),
+                    "workspace_root": strip_verbatim(workspace_root),
                 }),
-            })
+            },
+            Vec::new(),
+        )),
+        NativeOp::PathInfo { .. } => {
+            let meta = fs::metadata(target).ok();
+            Ok((
+                CachedNativePayload {
+                    files_scanned: 1,
+                    bytes_read: 0,
+                    truncated: false,
+                    exit_code: 0,
+                    data: json!({
+                        "path": strip_verbatim(target),
+                        "relative": rel_display(target, workspace_root),
+                        "basename": target.file_name().and_then(|n| n.to_str()),
+                        "dirname": target.parent().map(strip_verbatim),
+                        "extension": target.extension().and_then(|e| e.to_str()),
+                        "exists": meta.is_some(),
+                        "is_file": meta.as_ref().is_some_and(|m| m.is_file()),
+                        "is_dir": meta.as_ref().is_some_and(|m| m.is_dir()),
+                    }),
+                },
+                Vec::new(),
+            ))
         }
         NativeOp::Stat { .. } => {
             let meta = fs::metadata(target).map_err(|err| {
@@ -687,7 +875,7 @@ fn run_op_uncached(
             let mut sample_binary = None;
             let mut bytes_read = 0u64;
             if meta.is_file()
-                && let Ok(mut f) = File::open(target)
+                && let Ok(mut f) = open_sequential(target)
             {
                 let mut sample = [0u8; 4096];
                 if let Ok(n) = f.read(&mut sample) {
@@ -695,21 +883,24 @@ fn run_op_uncached(
                     sample_binary = Some(is_probably_binary(&sample[..n]));
                 }
             }
-            Ok(CachedNativePayload {
-                files_scanned: 1,
-                bytes_read,
-                truncated: false,
-                exit_code: 0,
-                data: json!({
-                    "path": strip_verbatim(target),
-                    "relative": rel_display(target, workspace_root),
-                    "kind": if meta.is_dir() { "dir" } else if meta.is_file() { "file" } else { "other" },
-                    "size_bytes": meta.len(),
-                    "readonly": meta.permissions().readonly(),
-                    "modified_epoch_ms": modified_ms,
-                    "is_binary": sample_binary,
-                }),
-            })
+            Ok((
+                CachedNativePayload {
+                    files_scanned: 1,
+                    bytes_read,
+                    truncated: false,
+                    exit_code: 0,
+                    data: json!({
+                        "path": strip_verbatim(target),
+                        "relative": rel_display(target, workspace_root),
+                        "kind": if meta.is_dir() { "dir" } else if meta.is_file() { "file" } else { "other" },
+                        "size_bytes": meta.len(),
+                        "readonly": meta.permissions().readonly(),
+                        "modified_epoch_ms": modified_ms,
+                        "is_binary": sample_binary,
+                    }),
+                },
+                Vec::new(),
+            ))
         }
         NativeOp::ListDir {
             include_hidden,
@@ -724,6 +915,7 @@ fn run_op_uncached(
                 )
             })?;
             let limit = (*max_entries).clamp(1, 10_000);
+            let mut total = 0usize;
             for item in rd {
                 check_control(cancellation, deadline)?;
                 let Ok(entry) = item else { continue };
@@ -735,34 +927,39 @@ fn run_op_uncached(
                 if !WorkspaceGuard::entry_within_root(&path, workspace_root) {
                     continue;
                 }
-                let meta = entry.metadata().ok();
-                let kind = match &meta {
-                    Some(m) if m.is_dir() => "dir",
-                    Some(m) if m.is_file() => "file",
-                    _ => "other",
-                };
-                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                entries.push((name, kind, size));
+                total += 1;
+                if entries.len() < MAX_COLLECTED_PATHS {
+                    let meta = entry.metadata().ok();
+                    let kind = match &meta {
+                        Some(m) if m.is_dir() => "dir",
+                        Some(m) if m.is_file() => "file",
+                        _ => "other",
+                    };
+                    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                    entries.push((name, kind, size));
+                }
             }
             entries.sort_by(|a, b| a.0.cmp(&b.0));
-            let total = entries.len();
             let truncated = total > limit;
             entries.truncate(limit);
             let formatted: Vec<Value> = entries
                 .into_iter()
                 .map(|(name, kind, size)| json!({ "name": name, "kind": kind, "size": size }))
                 .collect();
-            Ok(CachedNativePayload {
-                files_scanned: total,
-                bytes_read: 0,
-                truncated,
-                exit_code: 0,
-                data: json!({
-                    "dir": strip_verbatim(target),
-                    "total_entries": total,
-                    "entries": formatted,
-                }),
-            })
+            Ok((
+                CachedNativePayload {
+                    files_scanned: total,
+                    bytes_read: 0,
+                    truncated,
+                    exit_code: 0,
+                    data: json!({
+                        "dir": strip_verbatim(target),
+                        "total_entries": total,
+                        "entries": formatted,
+                    }),
+                },
+                Vec::new(),
+            ))
         }
         NativeOp::FindFiles {
             pattern,
@@ -814,6 +1011,9 @@ fn run_op_uncached(
             max_output,
             deadline,
             cancellation,
+            cache,
+            consistency,
+            config_digest,
         ),
         NativeOp::ReadFile {
             start_line,
@@ -827,7 +1027,8 @@ fn run_op_uncached(
             *end_line,
             *line_numbers,
             max_output,
-        ),
+        )
+        .map(|p| (p, Vec::new())),
         NativeOp::CountLines {
             extensions,
             respect_gitignore,
@@ -867,7 +1068,8 @@ fn run_op_uncached(
             extensions,
             deadline,
             cancellation,
-        ),
+        )
+        .map(|p| (p, Vec::new())),
         NativeOp::TextTransform {
             transform,
             limit,
@@ -881,8 +1083,11 @@ fn run_op_uncached(
             pattern.as_deref(),
             *reverse,
             max_output,
-        ),
-        NativeOp::RepoInspect { .. } => run_repo_inspect(target, workspace_root),
+        )
+        .map(|p| (p, Vec::new())),
+        NativeOp::RepoInspect { .. } => {
+            run_repo_inspect(target, workspace_root).map(|p| (p, Vec::new()))
+        }
     }
 }
 
@@ -899,7 +1104,7 @@ fn run_find_files(
     file_type: Option<&str>,
     deadline: Instant,
     cancellation: &CancellationToken,
-) -> Result<CachedNativePayload, CliError> {
+) -> Result<(CachedNativePayload, Vec<PathBuf>), CliError> {
     let want_files = file_type.is_none_or(|t| t == "file" || t == "f");
     let want_dirs = file_type.is_some_and(|t| t == "dir" || t == "d");
     run_find_files_flushed(
@@ -947,11 +1152,13 @@ fn run_find_files_flushed(
     want_dirs: bool,
     deadline: Instant,
     cancellation: &CancellationToken,
-) -> Result<CachedNativePayload, CliError> {
+) -> Result<(CachedNativePayload, Vec<PathBuf>), CliError> {
     let re = match pattern {
         Some(p) if !p.is_empty() => Some(
             RegexBuilder::new(p)
                 .case_insensitive(cfg!(windows))
+                .size_limit(MAX_REGEX_BYTES)
+                .dfa_size_limit(MAX_REGEX_BYTES)
                 .build()
                 .map_err(|err| {
                     CliError::new(
@@ -972,14 +1179,13 @@ fn run_find_files_flushed(
         .ignore(respect_gitignore)
         .parents(respect_gitignore)
         .max_depth(max_depth)
-        .threads(
-            std::thread::available_parallelism()
-                .map(|n| n.get().min(MAX_WALK_THREADS))
-                .unwrap_or(4),
-        );
+        .threads(optimal_walk_threads());
 
     let results: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let ignore_deps: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
     let scanned = Arc::new(AtomicUsize::new(0));
+    let collected = Arc::new(AtomicUsize::new(0));
+    let capped = Arc::new(AtomicBool::new(false));
     let aborted = Arc::new(AtomicBool::new(false));
     let root_arc = Arc::new(workspace_root.to_path_buf());
     let target_arc = Arc::new(target.to_path_buf());
@@ -992,7 +1198,13 @@ fn run_find_files_flushed(
             local: Vec::with_capacity(64),
             shared: Arc::clone(&results),
         };
+        let mut dep_flusher = VecFlusher {
+            local: Vec::new(),
+            shared: Arc::clone(&ignore_deps),
+        };
         let scanned = Arc::clone(&scanned);
+        let collected = Arc::clone(&collected);
+        let capped = Arc::clone(&capped);
         let aborted = Arc::clone(&aborted);
         let root_arc = Arc::clone(&root_arc);
         let target_arc = Arc::clone(&target_arc);
@@ -1020,6 +1232,13 @@ fn run_find_files_flushed(
             let is_file = ft.is_some_and(|t| t.is_file());
             scanned.fetch_add(1, Ordering::Relaxed);
 
+            if is_dir && respect_gitignore {
+                let nested_gi = path.join(".gitignore");
+                if nested_gi.is_file() && dep_flusher.local.len() < 32 {
+                    dep_flusher.local.push(nested_gi);
+                }
+            }
+
             if (is_file && !want_files) || (is_dir && !want_dirs) || (!is_file && !is_dir) {
                 return ignore::WalkState::Continue;
             }
@@ -1032,7 +1251,12 @@ fn run_find_files_flushed(
             {
                 return ignore::WalkState::Continue;
             }
-            flusher.local.push(rel);
+            let prev = collected.fetch_add(1, Ordering::Relaxed);
+            if prev < MAX_COLLECTED_PATHS {
+                flusher.local.push(rel);
+            } else {
+                capped.store(true, Ordering::Relaxed);
+            }
             ignore::WalkState::Continue
         })
     });
@@ -1046,26 +1270,34 @@ fn run_find_files_flushed(
         .map_err(|_| CliError::new(ErrorCategory::IoError, "find_files mutex poisoned"))?
         .clone();
     files.sort();
-    let total_matched = files.len();
-    let truncated = total_matched > max_results;
+    let total_matched = collected.load(Ordering::Relaxed);
+    let truncated = total_matched > max_results || capped.load(Ordering::Relaxed);
     files.truncate(max_results);
 
-    Ok(CachedNativePayload {
-        files_scanned: scanned.load(Ordering::Relaxed),
-        bytes_read: 0,
-        truncated,
-        exit_code: 0,
-        data: json!({
-            "root": strip_verbatim(target),
-            "total_matched": total_matched,
-            "files": files,
-        }),
-    })
+    let extra_deps = ignore_deps
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+
+    Ok((
+        CachedNativePayload {
+            files_scanned: scanned.load(Ordering::Relaxed),
+            bytes_read: 0,
+            truncated,
+            exit_code: 0,
+            data: json!({
+                "root": strip_verbatim(target),
+                "total_matched": total_matched,
+                "files": files,
+            }),
+        },
+        extra_deps,
+    ))
 }
 
 enum SearchMatcher {
     MultiLiteral(aho_corasick::AhoCorasick),
-    SingleRegex(regex::Regex),
+    SingleRegex(regex::bytes::Regex),
 }
 
 #[derive(Clone)]
@@ -1073,6 +1305,164 @@ struct MatchHit {
     file: String,
     line_number: usize,
     line: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_raw_bytes_for_matches(
+    raw: &[u8],
+    rel: &str,
+    matcher: &SearchMatcher,
+    count_only: bool,
+    files_only: bool,
+    max_matches: usize,
+    global_hits_collected: &AtomicUsize,
+    local_hits: &mut Vec<MatchHit>,
+    local_files: &mut Vec<(String, usize)>,
+    local_pat_counts: &mut [usize],
+) {
+    match matcher {
+        SearchMatcher::MultiLiteral(ac) => {
+            let Some(first) = ac.find(raw) else {
+                return;
+            };
+            if is_probably_binary(raw) {
+                return;
+            }
+            let mut matched_in_file = 0usize;
+            let mut line_num = 1usize;
+            let mut prev_line_start = 0usize;
+            let mut pos = first.start();
+            let mut last_counted_line_start = usize::MAX;
+            let hit_budget = max_matches.saturating_mul(2);
+
+            while pos < raw.len() {
+                let line_start = memrchr(b'\n', &raw[..pos]).map_or(0, |idx| idx + 1);
+                let line_end_raw = memchr(b'\n', &raw[pos..]).map_or(raw.len(), |idx| pos + idx);
+                let line_end = if line_end_raw > line_start && raw[line_end_raw - 1] == b'\r' {
+                    line_end_raw - 1
+                } else {
+                    line_end_raw
+                };
+
+                if line_start != last_counted_line_start {
+                    line_num += memchr_iter(b'\n', &raw[prev_line_start..line_start]).count();
+                    prev_line_start = line_start;
+                    last_counted_line_start = line_start;
+
+                    let line_bytes = &raw[line_start..line_end];
+                    let mut seen_pats = [false; 64];
+                    for mat in ac.find_iter(line_bytes) {
+                        let pid = mat.pattern().as_usize();
+                        if pid < seen_pats.len() {
+                            if !seen_pats[pid] {
+                                seen_pats[pid] = true;
+                                local_pat_counts[pid] += 1;
+                            }
+                        } else if pid < local_pat_counts.len() {
+                            local_pat_counts[pid] += 1;
+                        }
+                    }
+
+                    matched_in_file += 1;
+                    if !count_only
+                        && !files_only
+                        && local_hits.len() < max_matches
+                        && global_hits_collected.load(Ordering::Relaxed) < hit_budget
+                    {
+                        global_hits_collected.fetch_add(1, Ordering::Relaxed);
+                        let line_str = String::from_utf8_lossy(line_bytes);
+                        let clipped = if line_str.len() > 500 {
+                            let end = line_str.floor_char_boundary(500);
+                            format!("{}...", &line_str[..end])
+                        } else {
+                            line_str.into_owned()
+                        };
+                        local_hits.push(MatchHit {
+                            file: rel.to_owned(),
+                            line_number: line_num,
+                            line: clipped,
+                        });
+                    }
+                }
+
+                let next_start = (line_end_raw + 1).min(raw.len());
+                if next_start >= raw.len() {
+                    break;
+                }
+                match ac.find(&raw[next_start..]) {
+                    Some(m) => pos = next_start + m.start(),
+                    None => break,
+                }
+            }
+
+            if matched_in_file > 0 {
+                local_files.push((rel.to_owned(), matched_in_file));
+            }
+        }
+        SearchMatcher::SingleRegex(re) => {
+            let Some(first) = re.find(raw) else {
+                return;
+            };
+            if is_probably_binary(raw) {
+                return;
+            }
+            let mut matched_in_file = 0usize;
+            let mut line_num = 1usize;
+            let mut prev_line_start = 0usize;
+            let mut pos = first.start();
+            let hit_budget = max_matches.saturating_mul(2);
+
+            while pos < raw.len() {
+                let line_start = memrchr(b'\n', &raw[..pos]).map_or(0, |idx| idx + 1);
+                let line_end_raw = memchr(b'\n', &raw[pos..]).map_or(raw.len(), |idx| pos + idx);
+                let line_end = if line_end_raw > line_start && raw[line_end_raw - 1] == b'\r' {
+                    line_end_raw - 1
+                } else {
+                    line_end_raw
+                };
+                line_num += memchr_iter(b'\n', &raw[prev_line_start..line_start]).count();
+                prev_line_start = line_start;
+
+                let line_bytes = &raw[line_start..line_end];
+                if re.is_match(line_bytes) {
+                    matched_in_file += 1;
+                    local_pat_counts[0] += 1;
+                    if !count_only
+                        && !files_only
+                        && local_hits.len() < max_matches
+                        && global_hits_collected.load(Ordering::Relaxed) < hit_budget
+                    {
+                        global_hits_collected.fetch_add(1, Ordering::Relaxed);
+                        let line_str = String::from_utf8_lossy(line_bytes);
+                        let clipped = if line_str.len() > 500 {
+                            let end = line_str.floor_char_boundary(500);
+                            format!("{}...", &line_str[..end])
+                        } else {
+                            line_str.into_owned()
+                        };
+                        local_hits.push(MatchHit {
+                            file: rel.to_owned(),
+                            line_number: line_num,
+                            line: clipped,
+                        });
+                    }
+                }
+
+                let next_start = (line_end_raw + 1).min(raw.len());
+                if next_start >= raw.len() {
+                    break;
+                }
+                match re.find(&raw[next_start..]) {
+                    Some(m) => pos = next_start + m.start(),
+                    None => break,
+                }
+            }
+
+            if matched_in_file > 0 {
+                local_files.push((rel.to_owned(), matched_in_file));
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1092,7 +1482,10 @@ fn run_search_text(
     max_output: usize,
     deadline: Instant,
     cancellation: &CancellationToken,
-) -> Result<CachedNativePayload, CliError> {
+    cache: Option<&AdaptiveCache>,
+    consistency: CacheConsistencyMode,
+    config_digest: &str,
+) -> Result<(CachedNativePayload, Vec<PathBuf>), CliError> {
     let mut all_pats: Vec<String> = Vec::new();
     if let Some(p) = pattern
         && !p.is_empty()
@@ -1110,8 +1503,18 @@ fn run_search_text(
             "`search_text` requires a non-empty `pattern` or `patterns` array",
         ));
     }
+    if all_pats.len() > MAX_SEARCH_PATTERNS {
+        return Err(CliError::new(
+            ErrorCategory::InvalidRequest,
+            format!(
+                "`search_text` accepts at most {MAX_SEARCH_PATTERNS} patterns (got {})",
+                all_pats.len()
+            ),
+        ));
+    }
 
-    let matcher = if fixed_strings || all_pats.len() > 1 {
+    let is_literal = fixed_strings || all_pats.len() > 1;
+    let matcher = if is_literal {
         let ac = AhoCorasickBuilder::new()
             .ascii_case_insensitive(case_insensitive)
             .match_kind(MatchKind::LeftmostFirst)
@@ -1124,8 +1527,10 @@ fn run_search_text(
             })?;
         Arc::new(SearchMatcher::MultiLiteral(ac))
     } else {
-        let re = RegexBuilder::new(&all_pats[0])
+        let re = BytesRegexBuilder::new(&all_pats[0])
             .case_insensitive(case_insensitive)
+            .size_limit(MAX_REGEX_BYTES)
+            .dfa_size_limit(MAX_REGEX_BYTES)
             .build()
             .map_err(|err| {
                 CliError::new(
@@ -1136,224 +1541,340 @@ fn run_search_text(
         Arc::new(SearchMatcher::SingleRegex(re))
     };
 
+    let pattern_trigram_masks: Option<Vec<u64>> =
+        if is_literal && all_pats.iter().all(|p| p.len() >= 3) {
+            Some(
+                all_pats
+                    .iter()
+                    .map(|p| compute_trigram_mask(p.as_bytes()))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
     let files_scanned = Arc::new(AtomicUsize::new(0));
     let bytes_read = Arc::new(AtomicUsize::new(0));
+    let global_hits_collected = Arc::new(AtomicUsize::new(0));
     let aborted = Arc::new(AtomicBool::new(false));
     let hits: Arc<Mutex<Vec<MatchHit>>> = Arc::new(Mutex::new(Vec::new()));
     let file_counts: Arc<Mutex<Vec<(String, usize)>>> = Arc::new(Mutex::new(Vec::new()));
     let pattern_counts: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(vec![0usize; all_pats.len()]));
+    let discovered_ignore_deps: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
 
-    let scan_one = |path: &Path,
-                    base: &Path,
-                    scratch: &mut Vec<u8>,
-                    local_hits: &mut Vec<MatchHit>,
-                    local_files: &mut Vec<(String, usize)>,
-                    local_pat_counts: &mut [usize]| {
-        scratch.clear();
-        let Ok(file) = File::open(path) else {
-            return;
-        };
-        let Ok(n) = file.take(MAX_NATIVE_FILE_BYTES + 1).read_to_end(scratch) else {
-            return;
-        };
-        if n == 0 || (n as u64) > MAX_NATIVE_FILE_BYTES {
-            return;
-        }
-        files_scanned.fetch_add(1, Ordering::Relaxed);
-        bytes_read.fetch_add(n, Ordering::Relaxed);
-
-        match matcher.as_ref() {
-            SearchMatcher::MultiLiteral(ac) => {
-                // Zero-allocation SIMD fast-reject directly on raw bytes BEFORE
-                // binary probe, UTF-8 decoding, or path formatting!
-                if ac.find(scratch.as_slice()).is_none() {
-                    return;
-                }
-                if is_probably_binary(scratch) {
-                    return;
-                }
-                let text = String::from_utf8_lossy(scratch);
-                let rel = rel_display(path, base);
-                let mut matched_in_file = 0usize;
-                for (idx, line) in text.lines().enumerate() {
-                    let mut line_matched = false;
-                    let mut seen_pats = [false; 64];
-                    for mat in ac.find_iter(line.as_bytes()) {
-                        let pid = mat.pattern().as_usize();
-                        if pid < seen_pats.len() {
-                            if !seen_pats[pid] {
-                                seen_pats[pid] = true;
-                                local_pat_counts[pid] += 1;
-                            }
-                        } else if pid < local_pat_counts.len() {
-                            local_pat_counts[pid] += 1;
-                        }
-                        line_matched = true;
-                    }
-                    if line_matched {
-                        matched_in_file += 1;
-                        if !count_only && !files_only && local_hits.len() < max_matches {
-                            let clipped = if line.len() > 500 {
-                                let end = line.floor_char_boundary(500);
-                                format!("{}...", &line[..end])
-                            } else {
-                                line.to_owned()
-                            };
-                            local_hits.push(MatchHit {
-                                file: rel.clone(),
-                                line_number: idx + 1,
-                                line: clipped,
-                            });
-                        }
-                    }
-                }
-                if matched_in_file > 0 {
-                    local_files.push((rel, matched_in_file));
-                }
-            }
-            SearchMatcher::SingleRegex(re) => {
-                if is_probably_binary(scratch) {
-                    return;
-                }
-                let text = String::from_utf8_lossy(scratch);
-                if !re.is_match(&text) {
-                    return;
-                }
-                let rel = rel_display(path, base);
-                let mut matched_in_file = 0usize;
-                for (idx, line) in text.lines().enumerate() {
-                    if re.is_match(line) {
-                        matched_in_file += 1;
-                        local_pat_counts[0] += 1;
-                        if !count_only && !files_only && local_hits.len() < max_matches {
-                            let clipped = if line.len() > 500 {
-                                let end = line.floor_char_boundary(500);
-                                format!("{}...", &line[..end])
-                            } else {
-                                line.to_owned()
-                            };
-                            local_hits.push(MatchHit {
-                                file: rel.clone(),
-                                line_number: idx + 1,
-                                line: clipped,
-                            });
-                        }
-                    }
-                }
-                if matched_in_file > 0 {
-                    local_files.push((rel, matched_in_file));
-                }
-            }
-        }
+    let snap_key = if target.is_dir() && cache.is_some() {
+        Some(SearchSnapshotKey::new(
+            workspace_root.to_path_buf(),
+            target.to_path_buf(),
+            respect_gitignore,
+            include_hidden,
+            extensions,
+            config_digest,
+        ))
+    } else {
+        None
     };
 
-    if target.is_file() {
-        let mut scratch = Vec::with_capacity(64 * 1024);
+    let used_snapshot = if let (Some(c), Some(skey)) = (cache, snap_key.as_ref())
+        && let Some(snapshot) = c.get_search_snapshot(skey, consistency)
+    {
         let mut lh = Vec::new();
         let mut lf = Vec::new();
         let mut lp = vec![0usize; all_pats.len()];
-        let base = target.parent().unwrap_or(workspace_root);
-        scan_one(target, base, &mut scratch, &mut lh, &mut lf, &mut lp);
+        for entry in &snapshot.files {
+            if cancellation.is_cancelled() || Instant::now() >= deadline {
+                check_control(cancellation, deadline)?;
+            }
+            files_scanned.fetch_add(1, Ordering::Relaxed);
+            if entry.is_binary || entry.bytes.is_empty() {
+                continue;
+            }
+            if let Some(ref masks) = pattern_trigram_masks
+                && !masks.iter().any(|&pm| (entry.trigram_mask & pm) == pm)
+            {
+                continue;
+            }
+            bytes_read.fetch_add(entry.bytes.len(), Ordering::Relaxed);
+            scan_raw_bytes_for_matches(
+                &entry.bytes,
+                &entry.rel_path,
+                matcher.as_ref(),
+                count_only,
+                files_only,
+                max_matches,
+                &global_hits_collected,
+                &mut lh,
+                &mut lf,
+                &mut lp,
+            );
+        }
         hits.lock().unwrap().append(&mut lh);
         file_counts.lock().unwrap().append(&mut lf);
         let mut pc = pattern_counts.lock().unwrap();
         for (dst, src) in pc.iter_mut().zip(lp.iter()) {
             *dst += *src;
         }
+        true
     } else {
-        let mut builder = WalkBuilder::new(target);
-        builder
-            .hidden(!include_hidden)
-            .git_ignore(respect_gitignore)
-            .git_global(respect_gitignore)
-            .git_exclude(respect_gitignore)
-            .ignore(respect_gitignore)
-            .parents(respect_gitignore)
-            .threads(
-                std::thread::available_parallelism()
-                    .map(|n| n.get().min(MAX_WALK_THREADS))
-                    .unwrap_or(4),
-            );
+        false
+    };
 
-        let root_arc = Arc::new(workspace_root.to_path_buf());
-        let target_arc = Arc::new(target.to_path_buf());
-        let exts_arc = Arc::new(extensions.to_vec());
-        let cancel = cancellation.clone();
-        let pat_len = all_pats.len();
+    if !used_snapshot {
+        if target.is_file() {
+            let mut scratch = Vec::with_capacity(64 * 1024);
+            let hint_len = fs::metadata(target).ok().map(|m| m.len());
+            if let Ok(Some(n)) = read_sized_into_scratch(target, hint_len, &mut scratch) {
+                files_scanned.fetch_add(1, Ordering::Relaxed);
+                bytes_read.fetch_add(n, Ordering::Relaxed);
+                let mut lh = Vec::new();
+                let mut lf = Vec::new();
+                let mut lp = vec![0usize; all_pats.len()];
+                let base = target.parent().unwrap_or(workspace_root);
+                let rel = rel_display(target, base);
+                scan_raw_bytes_for_matches(
+                    &scratch[..n],
+                    &rel,
+                    matcher.as_ref(),
+                    count_only,
+                    files_only,
+                    max_matches,
+                    &global_hits_collected,
+                    &mut lh,
+                    &mut lf,
+                    &mut lp,
+                );
+                hits.lock().unwrap().append(&mut lh);
+                file_counts.lock().unwrap().append(&mut lf);
+                let mut pc = pattern_counts.lock().unwrap();
+                for (dst, src) in pc.iter_mut().zip(lp.iter()) {
+                    *dst += *src;
+                }
+            }
+        } else {
+            let collect_snapshot = cache.is_some()
+                && consistency == CacheConsistencyMode::WatcherAssisted
+                && snap_key.is_some();
+            let snap_gen_before = if collect_snapshot {
+                cache.map(|c| c.ensure_workspace_watch(workspace_root))
+            } else {
+                None
+            };
+            let snap_entries: Arc<Mutex<Vec<SnapshotFileEntry>>> = Arc::new(Mutex::new(Vec::new()));
+            let snap_total_bytes = Arc::new(AtomicUsize::new(0));
+            let snap_overflowed = Arc::new(AtomicBool::new(false));
+            let snap_budget = MAX_SEARCH_SNAPSHOT_TOTAL_BYTES / 2;
 
-        struct SearchFlusher {
-            hits: Vec<MatchHit>,
-            files: Vec<(String, usize)>,
-            pat_counts: Vec<usize>,
-            shared_hits: Arc<Mutex<Vec<MatchHit>>>,
-            shared_files: Arc<Mutex<Vec<(String, usize)>>>,
-            shared_pats: Arc<Mutex<Vec<usize>>>,
-        }
-        impl Drop for SearchFlusher {
-            fn drop(&mut self) {
-                if !self.hits.is_empty()
-                    && let Ok(mut g) = self.shared_hits.lock()
-                {
-                    g.append(&mut self.hits);
-                }
-                if !self.files.is_empty()
-                    && let Ok(mut g) = self.shared_files.lock()
-                {
-                    g.append(&mut self.files);
-                }
-                if let Ok(mut g) = self.shared_pats.lock() {
-                    for (dst, src) in g.iter_mut().zip(self.pat_counts.iter()) {
-                        *dst += *src;
+            let mut builder = WalkBuilder::new(target);
+            builder
+                .hidden(!include_hidden)
+                .git_ignore(respect_gitignore)
+                .git_global(respect_gitignore)
+                .git_exclude(respect_gitignore)
+                .ignore(respect_gitignore)
+                .parents(respect_gitignore)
+                .threads(optimal_walk_threads());
+
+            let root_arc = Arc::new(workspace_root.to_path_buf());
+            let target_arc = Arc::new(target.to_path_buf());
+            let exts_arc = Arc::new(extensions.to_vec());
+            let cancel = cancellation.clone();
+            let pat_len = all_pats.len();
+
+            struct SearchFlusher {
+                hits: Vec<MatchHit>,
+                files: Vec<(String, usize)>,
+                pat_counts: Vec<usize>,
+                snaps: Vec<SnapshotFileEntry>,
+                ignore_deps: Vec<PathBuf>,
+                shared_hits: Arc<Mutex<Vec<MatchHit>>>,
+                shared_files: Arc<Mutex<Vec<(String, usize)>>>,
+                shared_pats: Arc<Mutex<Vec<usize>>>,
+                shared_snaps: Arc<Mutex<Vec<SnapshotFileEntry>>>,
+                shared_deps: Arc<Mutex<Vec<PathBuf>>>,
+            }
+            impl Drop for SearchFlusher {
+                fn drop(&mut self) {
+                    if !self.hits.is_empty()
+                        && let Ok(mut g) = self.shared_hits.lock()
+                    {
+                        g.append(&mut self.hits);
+                    }
+                    if !self.files.is_empty()
+                        && let Ok(mut g) = self.shared_files.lock()
+                    {
+                        g.append(&mut self.files);
+                    }
+                    if let Ok(mut g) = self.shared_pats.lock() {
+                        for (dst, src) in g.iter_mut().zip(self.pat_counts.iter()) {
+                            *dst += *src;
+                        }
+                    }
+                    if !self.snaps.is_empty()
+                        && let Ok(mut g) = self.shared_snaps.lock()
+                    {
+                        g.append(&mut self.snaps);
+                    }
+                    if !self.ignore_deps.is_empty()
+                        && let Ok(mut g) = self.shared_deps.lock()
+                    {
+                        g.append(&mut self.ignore_deps);
                     }
                 }
             }
-        }
 
-        builder.build_parallel().run(|| {
-            let mut flusher = SearchFlusher {
-                hits: Vec::new(),
-                files: Vec::new(),
-                pat_counts: vec![0usize; pat_len],
-                shared_hits: Arc::clone(&hits),
-                shared_files: Arc::clone(&file_counts),
-                shared_pats: Arc::clone(&pattern_counts),
-            };
-            let mut scratch = Vec::with_capacity(64 * 1024);
-            let root_arc = Arc::clone(&root_arc);
-            let target_arc = Arc::clone(&target_arc);
-            let exts_arc = Arc::clone(&exts_arc);
-            let aborted = Arc::clone(&aborted);
-            let cancel = cancel.clone();
-
-            Box::new(move |entry| {
-                if cancel.is_cancelled() || Instant::now() >= deadline {
-                    aborted.store(true, Ordering::Relaxed);
-                    return ignore::WalkState::Quit;
-                }
-                let Ok(dent) = entry else {
-                    return ignore::WalkState::Continue;
+            builder.build_parallel().run(|| {
+                let mut flusher = SearchFlusher {
+                    hits: Vec::new(),
+                    files: Vec::new(),
+                    pat_counts: vec![0usize; pat_len],
+                    snaps: Vec::new(),
+                    ignore_deps: Vec::new(),
+                    shared_hits: Arc::clone(&hits),
+                    shared_files: Arc::clone(&file_counts),
+                    shared_pats: Arc::clone(&pattern_counts),
+                    shared_snaps: Arc::clone(&snap_entries),
+                    shared_deps: Arc::clone(&discovered_ignore_deps),
                 };
-                if !dent.file_type().is_some_and(|t| t.is_file()) {
-                    return ignore::WalkState::Continue;
+                let mut scratch = Vec::with_capacity(32 * 1024);
+                let root_arc = Arc::clone(&root_arc);
+                let target_arc = Arc::clone(&target_arc);
+                let exts_arc = Arc::clone(&exts_arc);
+                let matcher = Arc::clone(&matcher);
+                let files_scanned = Arc::clone(&files_scanned);
+                let bytes_read = Arc::clone(&bytes_read);
+                let global_hits = Arc::clone(&global_hits_collected);
+                let snap_total = Arc::clone(&snap_total_bytes);
+                let snap_over = Arc::clone(&snap_overflowed);
+                let aborted = Arc::clone(&aborted);
+                let cancel = cancel.clone();
+
+                Box::new(move |entry| {
+                    if cancel.is_cancelled() || Instant::now() >= deadline {
+                        aborted.store(true, Ordering::Relaxed);
+                        return ignore::WalkState::Quit;
+                    }
+                    let Ok(dent) = entry else {
+                        return ignore::WalkState::Continue;
+                    };
+                    let ft = dent.file_type();
+                    if ft.is_some_and(|t| t.is_dir()) {
+                        if respect_gitignore {
+                            let nested = dent.path().join(".gitignore");
+                            if nested.is_file() && flusher.ignore_deps.len() < 32 {
+                                flusher.ignore_deps.push(nested);
+                            }
+                        }
+                        return ignore::WalkState::Continue;
+                    }
+                    if !ft.is_some_and(|t| t.is_file()) {
+                        return ignore::WalkState::Continue;
+                    }
+                    let path = dent.path();
+                    if !WorkspaceGuard::dir_entry_within_root(&dent, &root_arc) {
+                        return ignore::WalkState::Skip;
+                    }
+                    if !has_matching_ext(path, &exts_arc) {
+                        return ignore::WalkState::Continue;
+                    }
+                    let hint_len = if cfg!(windows) {
+                        dent.metadata().ok().map(|m| m.len())
+                    } else {
+                        None
+                    };
+                    let Ok(Some(n)) = read_sized_into_scratch(path, hint_len, &mut scratch) else {
+                        return ignore::WalkState::Continue;
+                    };
+                    files_scanned.fetch_add(1, Ordering::Relaxed);
+                    bytes_read.fetch_add(n, Ordering::Relaxed);
+                    let raw = &scratch[..n];
+
+                    let rel_opt = if collect_snapshot && !snap_over.load(Ordering::Relaxed) {
+                        if n <= MAX_SNAPSHOT_FILE_BYTES {
+                            let new_total = snap_total.fetch_add(n, Ordering::Relaxed) + n;
+                            if new_total <= snap_budget {
+                                let is_bin = is_probably_binary(raw);
+                                let trigram_mask =
+                                    if is_bin { 0 } else { compute_trigram_mask(raw) };
+                                let rel = rel_display(path, &target_arc);
+                                flusher.snaps.push(SnapshotFileEntry {
+                                    rel_path: rel.clone(),
+                                    abs_path: path.to_path_buf(),
+                                    bytes: Arc::from(raw),
+                                    trigram_mask,
+                                    is_binary: is_bin,
+                                });
+                                Some(rel)
+                            } else {
+                                snap_over.store(true, Ordering::Relaxed);
+                                None
+                            }
+                        } else {
+                            snap_over.store(true, Ordering::Relaxed);
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    let has_match = match matcher.as_ref() {
+                        SearchMatcher::MultiLiteral(ac) => ac.find(raw).is_some(),
+                        SearchMatcher::SingleRegex(re) => re.is_match(raw),
+                    };
+                    if has_match {
+                        let rel = rel_opt.unwrap_or_else(|| rel_display(path, &target_arc));
+                        scan_raw_bytes_for_matches(
+                            raw,
+                            &rel,
+                            matcher.as_ref(),
+                            count_only,
+                            files_only,
+                            max_matches,
+                            &global_hits,
+                            &mut flusher.hits,
+                            &mut flusher.files,
+                            &mut flusher.pat_counts,
+                        );
+                    }
+                    ignore::WalkState::Continue
+                })
+            });
+
+            if !aborted.load(Ordering::Relaxed)
+                && collect_snapshot
+                && !snap_overflowed.load(Ordering::Relaxed)
+                && let (Some(c), Some(skey), Some((gen_before, true))) =
+                    (cache, snap_key, snap_gen_before)
+            {
+                let mut files_vec = snap_entries
+                    .lock()
+                    .map(|mut g| std::mem::take(&mut *g))
+                    .unwrap_or_default();
+                let mut dep_paths = collect_ancestor_ignore_deps(target, workspace_root);
+                if let Ok(extra) = discovered_ignore_deps.lock() {
+                    dep_paths.extend(extra.iter().cloned());
                 }
-                let path = dent.path();
-                if !WorkspaceGuard::dir_entry_within_root(&dent, &root_arc) {
-                    return ignore::WalkState::Skip;
-                }
-                if !has_matching_ext(path, &exts_arc) {
-                    return ignore::WalkState::Continue;
-                }
-                scan_one(
-                    path,
-                    &target_arc,
-                    &mut scratch,
-                    &mut flusher.hits,
-                    &mut flusher.files,
-                    &mut flusher.pat_counts,
+                let dep_checks: Vec<(PathBuf, Option<FileStamp>)> = dep_paths
+                    .into_iter()
+                    .map(|p| {
+                        let s = FileStamp::of(&p);
+                        (p, s)
+                    })
+                    .collect();
+                let total_b = snap_total_bytes.load(Ordering::Relaxed);
+                files_vec.shrink_to_fit();
+                c.put_search_snapshot(
+                    skey,
+                    Arc::new(WorkspaceSearchSnapshot {
+                        workspace_root: workspace_root.to_path_buf(),
+                        generation: gen_before,
+                        created_at: Instant::now(),
+                        total_bytes: total_b,
+                        files: files_vec,
+                        dep_checks,
+                    }),
                 );
-                ignore::WalkState::Continue
-            })
-        });
+            }
+        }
     }
 
     if aborted.load(Ordering::Relaxed) {
@@ -1416,6 +1937,9 @@ fn run_search_text(
                 "text": h.line,
             }));
         }
+        if total_matching_lines > emitted.len() {
+            truncated = true;
+        }
         json!({
             "total_matching_lines": total_matching_lines,
             "total_matching_files": total_matching_files,
@@ -1424,13 +1948,21 @@ fn run_search_text(
         })
     };
 
-    Ok(CachedNativePayload {
-        files_scanned: files_scanned.load(Ordering::Relaxed),
-        bytes_read: bytes_read.load(Ordering::Relaxed) as u64,
-        truncated,
-        exit_code: if total_matching_lines > 0 { 0 } else { 1 },
-        data,
-    })
+    let extra_deps = discovered_ignore_deps
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+
+    Ok((
+        CachedNativePayload {
+            files_scanned: files_scanned.load(Ordering::Relaxed),
+            bytes_read: bytes_read.load(Ordering::Relaxed) as u64,
+            truncated,
+            exit_code: if total_matching_lines > 0 { 0 } else { 1 },
+            data,
+        },
+        extra_deps,
+    ))
 }
 
 fn run_read_file(
@@ -1458,29 +1990,31 @@ fn run_read_file(
     }
 
     let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.lines().collect();
-    let total_lines = lines.len();
     let start = start_line.unwrap_or(1).max(1);
-    let end = end_line.unwrap_or(total_lines).min(total_lines);
+    let requested_end = end_line.unwrap_or(usize::MAX);
 
     let mut out = String::new();
+    let mut total_lines = 0usize;
     let mut returned = 0usize;
     let mut truncated = false;
-    if start <= end && total_lines > 0 {
-        for (idx, line) in lines[(start - 1)..end].iter().enumerate() {
-            let lineno = start + idx;
-            let piece = if line_numbers {
-                format!("{lineno}: {line}\n")
-            } else {
-                format!("{line}\n")
-            };
-            if out.len() + piece.len() > max_output {
-                truncated = true;
-                break;
-            }
-            out.push_str(&piece);
-            returned += 1;
+
+    for (idx, line) in text.lines().enumerate() {
+        let lineno = idx + 1;
+        total_lines = lineno;
+        if lineno < start || lineno > requested_end || truncated {
+            continue;
         }
+        let piece = if line_numbers {
+            format!("{lineno}: {line}\n")
+        } else {
+            format!("{line}\n")
+        };
+        if out.len() + piece.len() > max_output {
+            truncated = true;
+            continue;
+        }
+        out.push_str(&piece);
+        returned += 1;
     }
 
     Ok(CachedNativePayload {
@@ -1510,7 +2044,7 @@ fn run_count_lines(
     top_n: Option<usize>,
     deadline: Instant,
     cancellation: &CancellationToken,
-) -> Result<CachedNativePayload, CliError> {
+) -> Result<(CachedNativePayload, Vec<PathBuf>), CliError> {
     let count_bytes = |raw: &[u8]| -> (usize, usize, usize) {
         let lines = memchr_iter(b'\n', raw).count();
         let bytes = raw.len();
@@ -1530,18 +2064,21 @@ fn run_count_lines(
     if target.is_file() {
         let raw = read_bounded_file(target)?;
         let (lines, words, bytes) = count_bytes(&raw);
-        return Ok(CachedNativePayload {
-            files_scanned: 1,
-            bytes_read: bytes as u64,
-            truncated: false,
-            exit_code: 0,
-            data: json!({
-                "path": rel_display(target, workspace_root),
-                "lines": lines,
-                "words": words,
-                "bytes": bytes,
-            }),
-        });
+        return Ok((
+            CachedNativePayload {
+                files_scanned: 1,
+                bytes_read: bytes as u64,
+                truncated: false,
+                exit_code: 0,
+                data: json!({
+                    "path": rel_display(target, workspace_root),
+                    "lines": lines,
+                    "words": words,
+                    "bytes": bytes,
+                }),
+            },
+            Vec::new(),
+        ));
     }
 
     let mut builder = WalkBuilder::new(target);
@@ -1552,13 +2089,10 @@ fn run_count_lines(
         .git_exclude(respect_gitignore)
         .ignore(respect_gitignore)
         .parents(respect_gitignore)
-        .threads(
-            std::thread::available_parallelism()
-                .map(|n| n.get().min(MAX_WALK_THREADS))
-                .unwrap_or(4),
-        );
+        .threads(optimal_walk_threads());
 
     let per_file: Arc<Mutex<Vec<(String, usize, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+    let ignore_deps: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
     let total_lines = Arc::new(AtomicUsize::new(0));
     let total_bytes = Arc::new(AtomicUsize::new(0));
     let files_scanned = Arc::new(AtomicUsize::new(0));
@@ -1573,7 +2107,11 @@ fn run_count_lines(
             local: Vec::with_capacity(64),
             shared: Arc::clone(&per_file),
         };
-        let mut scratch = Vec::with_capacity(64 * 1024);
+        let mut dep_flusher = VecFlusher {
+            local: Vec::new(),
+            shared: Arc::clone(&ignore_deps),
+        };
+        let mut scratch = Vec::with_capacity(32 * 1024);
         let total_lines = Arc::clone(&total_lines);
         let total_bytes = Arc::clone(&total_bytes);
         let files_scanned = Arc::clone(&files_scanned);
@@ -1591,7 +2129,17 @@ fn run_count_lines(
             let Ok(dent) = entry else {
                 return ignore::WalkState::Continue;
             };
-            if !dent.file_type().is_some_and(|t| t.is_file()) {
+            let ft = dent.file_type();
+            if ft.is_some_and(|t| t.is_dir()) {
+                if respect_gitignore {
+                    let nested = dent.path().join(".gitignore");
+                    if nested.is_file() && dep_flusher.local.len() < 32 {
+                        dep_flusher.local.push(nested);
+                    }
+                }
+                return ignore::WalkState::Continue;
+            }
+            if !ft.is_some_and(|t| t.is_file()) {
                 return ignore::WalkState::Continue;
             }
             let path = dent.path();
@@ -1601,26 +2149,29 @@ fn run_count_lines(
             if !has_matching_ext(path, &exts_arc) {
                 return ignore::WalkState::Continue;
             }
-            scratch.clear();
-            let Ok(file) = File::open(path) else {
-                return ignore::WalkState::Continue;
+            let hint_len = if cfg!(windows) {
+                dent.metadata().ok().map(|m| m.len())
+            } else {
+                None
             };
-            let Ok(n) = file
-                .take(MAX_NATIVE_FILE_BYTES + 1)
-                .read_to_end(&mut scratch)
-            else {
-                return ignore::WalkState::Continue;
+            let n = match read_sized_into_scratch(path, hint_len, &mut scratch) {
+                Ok(Some(n)) => n,
+                Ok(None) if hint_len == Some(0) => 0,
+                _ => return ignore::WalkState::Continue,
             };
-            if (n as u64) > MAX_NATIVE_FILE_BYTES {
-                return ignore::WalkState::Continue;
-            }
-            let lines = memchr_iter(b'\n', &scratch).count();
+            let lines = if n == 0 {
+                0
+            } else {
+                memchr_iter(b'\n', &scratch[..n]).count()
+            };
             total_lines.fetch_add(lines, Ordering::Relaxed);
             total_bytes.fetch_add(n, Ordering::Relaxed);
             files_scanned.fetch_add(1, Ordering::Relaxed);
-            flusher
-                .local
-                .push((rel_display(path, &target_arc), lines, n));
+            if top_n.is_some() {
+                flusher
+                    .local
+                    .push((rel_display(path, &target_arc), lines, n));
+            }
             ignore::WalkState::Continue
         })
     });
@@ -1629,9 +2180,9 @@ fn run_count_lines(
         check_control(cancellation, deadline)?;
     }
 
-    let mut items = per_file.lock().unwrap().clone();
-    let count = items.len();
+    let count = files_scanned.load(Ordering::Relaxed);
     let top_files = if let Some(n) = top_n {
+        let mut items = per_file.lock().unwrap().clone();
         items.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         items
             .into_iter()
@@ -1642,19 +2193,27 @@ fn run_count_lines(
         Vec::new()
     };
 
-    Ok(CachedNativePayload {
-        files_scanned: files_scanned.load(Ordering::Relaxed),
-        bytes_read: total_bytes.load(Ordering::Relaxed) as u64,
-        truncated: false,
-        exit_code: 0,
-        data: json!({
-            "root": strip_verbatim(target),
-            "total_files": count,
-            "total_lines": total_lines.load(Ordering::Relaxed),
-            "total_bytes": total_bytes.load(Ordering::Relaxed),
-            "top_files": top_files,
-        }),
-    })
+    let extra_deps = ignore_deps
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+
+    Ok((
+        CachedNativePayload {
+            files_scanned: count,
+            bytes_read: total_bytes.load(Ordering::Relaxed) as u64,
+            truncated: false,
+            exit_code: 0,
+            data: json!({
+                "root": strip_verbatim(target),
+                "total_files": count,
+                "total_lines": total_lines.load(Ordering::Relaxed),
+                "total_bytes": total_bytes.load(Ordering::Relaxed),
+                "top_files": top_files,
+            }),
+        },
+        extra_deps,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1739,18 +2298,22 @@ fn run_log_query(
     let mut matched_lines = 0usize;
     let mut total_bytes = 0u64;
     let mut freq: HashMap<String, usize> = HashMap::new();
+    let mut freq_capped = false;
     let mut samples: Vec<String> = Vec::new();
+    let mut scratch = Vec::with_capacity(64 * 1024);
 
     for file in &files {
         check_control(cancellation, deadline)?;
-        let Ok(raw) = read_bounded_file(file) else {
+        let hint_len = fs::metadata(file).ok().map(|m| m.len());
+        let Ok(Some(n)) = read_sized_into_scratch(file, hint_len, &mut scratch) else {
             continue;
         };
-        total_bytes += raw.len() as u64;
-        if is_probably_binary(&raw) {
+        let raw = &scratch[..n];
+        total_bytes += n as u64;
+        if is_probably_binary(raw) {
             continue;
         }
-        let text = String::from_utf8_lossy(&raw);
+        let text = String::from_utf8_lossy(raw);
         for line in text.lines() {
             total_lines += 1;
             let matched = if let Some(ac) = &filter_ac {
@@ -1775,14 +2338,27 @@ fn run_log_query(
                         .next()
                         .unwrap_or("");
                     if !val.is_empty() {
-                        *freq.entry(val.to_owned()).or_insert(0) += 1;
+                        if let Some(c) = freq.get_mut(val) {
+                            *c += 1;
+                        } else if freq.len() < MAX_LOG_DISTINCT_KEYS {
+                            freq.insert(val.to_owned(), 1);
+                        } else {
+                            freq_capped = true;
+                        }
                     }
                 }
             } else if let Some(re) = &extract_re
                 && let Some(caps) = re.captures(line)
                 && let Some(m) = caps.get(1).or_else(|| caps.get(0))
             {
-                *freq.entry(m.as_str().to_owned()).or_insert(0) += 1;
+                let key = m.as_str();
+                if let Some(c) = freq.get_mut(key) {
+                    *c += 1;
+                } else if freq.len() < MAX_LOG_DISTINCT_KEYS {
+                    freq.insert(key.to_owned(), 1);
+                } else {
+                    freq_capped = true;
+                }
             }
         }
     }
@@ -1798,7 +2374,7 @@ fn run_log_query(
     Ok(CachedNativePayload {
         files_scanned: files.len(),
         bytes_read: total_bytes,
-        truncated: matched_lines > samples.len() && max_samples > 0,
+        truncated: freq_capped || (matched_lines > samples.len() && max_samples > 0),
         exit_code: 0,
         data: json!({
             "files_scanned": files.len(),
@@ -1827,19 +2403,27 @@ fn run_text_transform(
         ));
     }
     let text = String::from_utf8_lossy(&raw);
-    let mut lines: Vec<&str> = text.lines().collect();
 
     let result_lines: Vec<String> = match transform {
         "head" => {
             let n = limit.unwrap_or(20);
-            lines.into_iter().take(n).map(str::to_owned).collect()
+            text.lines().take(n).map(str::to_owned).collect()
         }
         "tail" => {
             let n = limit.unwrap_or(20);
-            let skip = lines.len().saturating_sub(n);
-            lines.into_iter().skip(skip).map(str::to_owned).collect()
+            let mut ring = std::collections::VecDeque::with_capacity(n.min(4096));
+            if n > 0 {
+                for l in text.lines() {
+                    if ring.len() == n {
+                        ring.pop_front();
+                    }
+                    ring.push_back(l);
+                }
+            }
+            ring.into_iter().map(str::to_owned).collect()
         }
         "sort" => {
+            let mut lines: Vec<&str> = text.lines().collect();
             lines.sort_unstable();
             if reverse {
                 lines.reverse();
@@ -1849,8 +2433,12 @@ fn run_text_transform(
         }
         "uniq_count" => {
             let mut map: HashMap<&str, usize> = HashMap::new();
-            for l in lines {
-                *map.entry(l).or_insert(0) += 1;
+            for l in text.lines() {
+                if let Some(c) = map.get_mut(l) {
+                    *c += 1;
+                } else if map.len() < MAX_LOG_DISTINCT_KEYS {
+                    map.insert(l, 1);
+                }
             }
             let mut pairs: Vec<(&str, usize)> = map.into_iter().collect();
             pairs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
@@ -1869,8 +2457,7 @@ fn run_text_transform(
                 )
             })?;
             let n = limit.unwrap_or(500);
-            lines
-                .into_iter()
+            text.lines()
                 .filter(|l| l.contains(pat))
                 .take(n)
                 .map(str::to_owned)
@@ -1915,7 +2502,12 @@ fn find_git_dir(start: &Path, workspace_root: &Path) -> Option<PathBuf> {
     loop {
         let dot_git = cur.join(".git");
         if dot_git.is_dir() {
-            return Some(dot_git);
+            if let Ok(canon) = fs::canonicalize(&dot_git)
+                && canon.starts_with(workspace_root)
+            {
+                return Some(canon);
+            }
+            return None;
         }
         if dot_git.is_file()
             && let Ok(content) = fs::read_to_string(&dot_git)
@@ -1934,6 +2526,18 @@ fn find_git_dir(start: &Path, workspace_root: &Path) -> Option<PathBuf> {
         cur = cur.parent()?;
     }
     None
+}
+
+fn resolve_git_commondir(git_dir: &Path, workspace_root: &Path) -> Option<PathBuf> {
+    let commondir_file = git_dir.join("commondir");
+    let raw = fs::read_to_string(commondir_file).ok()?;
+    let rel = raw.trim();
+    if rel.is_empty() {
+        return None;
+    }
+    let resolved = git_dir.join(rel);
+    let canon = fs::canonicalize(resolved).ok()?;
+    canon.starts_with(workspace_root).then_some(canon)
 }
 
 fn run_repo_inspect(target: &Path, workspace_root: &Path) -> Result<CachedNativePayload, CliError> {
@@ -1955,6 +2559,7 @@ fn run_repo_inspect(target: &Path, workspace_root: &Path) -> Result<CachedNative
     })?;
     let head_trim = head_raw.trim();
     let mut bytes_read = head_raw.len() as u64;
+    let common_dir = resolve_git_commondir(&git_dir, workspace_root);
     let (branch, detached, commit_sha) = if let Some(ref_name) = head_trim.strip_prefix("ref:") {
         let ref_name = ref_name.trim();
         let branch = ref_name
@@ -1962,18 +2567,29 @@ fn run_repo_inspect(target: &Path, workspace_root: &Path) -> Result<CachedNative
             .unwrap_or(ref_name)
             .to_owned();
         let ref_file = git_dir.join(ref_name);
+        let common_ref_file = common_dir.as_ref().map(|c| c.join(ref_name));
         let sha = if let Ok(s) = fs::read_to_string(&ref_file) {
             bytes_read += s.len() as u64;
             Some(s.trim().to_owned())
+        } else if let Some(cf) = common_ref_file
+            && let Ok(s) = fs::read_to_string(cf)
+        {
+            bytes_read += s.len() as u64;
+            Some(s.trim().to_owned())
         } else {
-            let packed = git_dir.join("packed-refs");
-            fs::read_to_string(&packed).ok().and_then(|p| {
-                bytes_read += p.len() as u64;
-                p.lines().find_map(|line| {
-                    let mut parts = line.split_whitespace();
-                    let sha = parts.next()?;
-                    let name = parts.next()?;
-                    (name == ref_name).then(|| sha.to_owned())
+            let packed_candidates = [
+                Some(git_dir.join("packed-refs")),
+                common_dir.as_ref().map(|c| c.join("packed-refs")),
+            ];
+            packed_candidates.into_iter().flatten().find_map(|packed| {
+                fs::read_to_string(&packed).ok().and_then(|p| {
+                    bytes_read += p.len() as u64;
+                    p.lines().find_map(|line| {
+                        let mut parts = line.split_whitespace();
+                        let sha = parts.next()?;
+                        let name = parts.next()?;
+                        (name == ref_name).then(|| sha.to_owned())
+                    })
                 })
             })
         };
