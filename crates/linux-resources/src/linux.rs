@@ -42,6 +42,18 @@ impl ResourceLimits {
         })
     }
 
+    pub fn cpu_millis(self) -> u32 {
+        self.cpu_millis
+    }
+
+    pub fn memory_bytes(self) -> u64 {
+        self.memory_bytes
+    }
+
+    pub fn tasks(self) -> u32 {
+        self.tasks
+    }
+
     fn cpu_max(self) -> String {
         format!(
             "{} {PERIOD_US}",
@@ -79,6 +91,13 @@ fn is_cgroup2(path: &Path) -> io::Result<bool> {
     }
     // SAFETY: statfs succeeded and initialized the structure.
     Ok(unsafe { info.assume_init() }.f_type as u64 == CGROUP2_MAGIC)
+}
+
+/// Validate that `parent` is an absolute, canonical, empty cgroup v2 domain
+/// directly above the calling supervisor's leaf with cpu, memory and pids
+/// subtree controllers enabled.
+pub fn validate_delegated_parent(parent: &Path) -> io::Result<PathBuf> {
+    validate_parent(parent)
 }
 
 fn validate_parent(parent: &Path) -> io::Result<PathBuf> {

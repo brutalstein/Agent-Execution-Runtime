@@ -142,7 +142,15 @@ fn explicit_environment_cwd_and_stdin_eof() {
 fn combined_retention_budget_does_not_block_flood() {
     let result = run(&["flood"], 10_000, 1024);
     assert!(result.outcome().exited_zero(), "{result:?}");
+    #[cfg(target_os = "linux")]
+    assert_eq!(result.backend_id(), "aer-backend-unix-linux");
+    #[cfg(target_os = "macos")]
+    assert_eq!(result.backend_id(), "aer-backend-unix-darwin");
+    assert_eq!(result.state(), aer_protocol::ExecutionState::Exited);
     assert_eq!(capture(&result).retained_bytes(), 1024);
+    assert_eq!(capture(&result).stdout_total_bytes(), 64 * 4096);
+    assert_eq!(capture(&result).stderr_total_bytes(), 64 * 4096);
+    assert_eq!(capture(&result).discarded_bytes(), 128 * 4096 - 1024);
     assert!(capture(&result).truncated());
     assert!(capture(&result).streams_complete());
 }
@@ -404,4 +412,62 @@ fn removed_working_directory_refuses_launch_and_keeps_runtime_usable() {
         .unwrap();
     assert!(result.outcome().exited_zero(), "{result:?}");
     assert_eq!(capture(&result).stdout(), b"own-session\n");
+}
+
+#[test]
+fn multi_program_allowlist_routes_independently_and_rejects_duplicates() {
+    let first = Workspace::new();
+    let second = Workspace::new();
+    fs::write(first.0.join("cwd-marker"), b"ws-one").unwrap();
+    fs::write(second.0.join("cwd-marker"), b"ws-two").unwrap();
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_aer-unix-fixture"));
+    let configured = UnixBackend::new(
+        "tool-a".into(),
+        exe.clone(),
+        first.0.clone(),
+        vec![("AER_FIXTURE_VALUE".into(), "alpha".into())],
+    )
+    .unwrap()
+    .approve(
+        "tool-b".into(),
+        exe.clone(),
+        second.0.clone(),
+        vec![("AER_FIXTURE_VALUE".into(), "beta".into())],
+    )
+    .unwrap();
+
+    let duplicate = UnixBackend::new("tool-a".into(), exe.clone(), first.0.clone(), vec![])
+        .unwrap()
+        .approve("tool-a".into(), exe, second.0.clone(), vec![]);
+    assert!(matches!(duplicate, Err(ConfigError::DuplicateAlias)));
+
+    let mut runtime = Runtime::new(configured, policy());
+    let token = CancellationToken::default();
+    for (alias, expected) in [("tool-a", "alpha:ws-one"), ("tool-b", "beta:ws-two")] {
+        let mut req = request(&["env-tag"], 10_000, 256);
+        req.program = alias.into();
+        let receipt = runtime.execute(req, &token).unwrap();
+        assert!(receipt.outcome().exited_zero(), "{receipt:?}");
+        assert_eq!(
+            String::from_utf8_lossy(capture(&receipt).stdout()).trim(),
+            expected
+        );
+    }
+    let mut denied = request(&["env-tag"], 10_000, 256);
+    denied.program = "tool-c".into();
+    assert_eq!(
+        runtime.execute(denied, &token).unwrap_err(),
+        Rejection::Authorization(AuthorizationError::ProgramNotAllowed)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn invalid_resource_group_parent_is_refused() {
+    let workspace = Workspace::new();
+    let limits = aer_backend_unix::ResourceLimits::new(100, 64 * 1024 * 1024, 4).unwrap();
+    for invalid in ["/sys/fs/cgroup", "/tmp", "relative"] {
+        let result = backend(&workspace).with_resource_group(PathBuf::from(invalid), limits);
+        assert!(matches!(result, Err(ConfigError::InvalidResourceGroup)));
+    }
 }

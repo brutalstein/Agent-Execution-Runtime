@@ -31,7 +31,9 @@ use aer_runtime::{
     Stream, Termination,
 };
 
-use crate::UnixBackend;
+use crate::config::ApprovedProgram;
+#[cfg(target_os = "linux")]
+use crate::config::ResourceGroupConfig;
 
 const POLL: Duration = Duration::from_millis(2);
 const GRACE: Duration = Duration::from_secs(2);
@@ -77,29 +79,40 @@ struct Image {
     executable: CString,
     argv: CVector,
     environment: CVector,
+    cgroup: Option<aer_linux_resources::Attachment>,
 }
 
 #[cfg(target_os = "linux")]
 impl Image {
-    fn new(config: &UnixBackend, request: &ValidatedRequest) -> io::Result<Self> {
-        let mut args = vec![config.executable().clone()];
+    fn new(
+        program: &ApprovedProgram,
+        request: &ValidatedRequest,
+        cgroup: Option<aer_linux_resources::Attachment>,
+    ) -> io::Result<Self> {
+        let mut args = vec![program.executable().clone()];
         for arg in request.args() {
             args.push(CString::new(arg.as_bytes()).map_err(io::Error::other)?);
         }
         Ok(Self {
-            executable: config.executable().clone(),
+            executable: program.executable().clone(),
             argv: CVector::new(args),
-            environment: CVector::new(config.environment().to_vec()),
+            environment: CVector::new(program.environment().to_vec()),
+            cgroup,
         })
     }
 
     // Called only in the post-fork pre-exec context. No allocation, locks,
     // logging, formatting, or Rust destructors on the successful exec path.
-    fn enter(&self, descriptor_boundary: fn() -> io::Result<()>) -> io::Result<()> {
+    fn enter(
+        &self,
+        descriptor_boundary: fn() -> io::Result<()>,
+        attach_cgroup: fn(Option<&aer_linux_resources::Attachment>) -> io::Result<()>,
+    ) -> io::Result<()> {
         // SAFETY: setsid is async-signal-safe; no input pointers.
         if unsafe { libc::setsid() } == -1 {
             return Err(io::Error::last_os_error());
         }
+        attach_cgroup(self.cgroup.as_ref())?;
         descriptor_boundary()?;
         // SAFETY: path and both null-terminated arrays are live. execve
         // does not perform execvp's ENOEXEC shell fallback.
@@ -112,6 +125,14 @@ impl Image {
         }
         Err(io::Error::last_os_error())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn attach_cgroup(cgroup: Option<&aer_linux_resources::Attachment>) -> io::Result<()> {
+    if let Some(attachment) = cgroup {
+        attachment.join_current_process()?;
+    }
+    Ok(())
 }
 
 /// Mark every ambient descriptor above stderr close-on-exec in the
@@ -138,27 +159,33 @@ fn descriptor_boundary() -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn launch(config: &UnixBackend, request: &ValidatedRequest) -> io::Result<NativeChild> {
-    launch_with_boundary(config, request, descriptor_boundary)
+fn launch(
+    program: &ApprovedProgram,
+    request: &ValidatedRequest,
+    cgroup: Option<aer_linux_resources::Attachment>,
+) -> io::Result<NativeChild> {
+    launch_with_hooks(program, request, cgroup, descriptor_boundary, attach_cgroup)
 }
 
 #[cfg(target_os = "linux")]
-fn launch_with_boundary(
-    config: &UnixBackend,
+fn launch_with_hooks(
+    program: &ApprovedProgram,
     request: &ValidatedRequest,
+    cgroup: Option<aer_linux_resources::Attachment>,
     boundary: fn() -> io::Result<()>,
+    attach_hook: fn(Option<&aer_linux_resources::Attachment>) -> io::Result<()>,
 ) -> io::Result<Child> {
-    let image = Image::new(config, request)?;
-    let mut command = Command::new(OsStr::from_bytes(config.executable().as_bytes()));
+    let image = Image::new(program, request, cgroup)?;
+    let mut command = Command::new(OsStr::from_bytes(program.executable().as_bytes()));
     command
-        .current_dir(config.cwd())
+        .current_dir(program.cwd())
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // SAFETY: all exec data was allocated before fork. enter performs only
     // async-signal-safe system calls and reads owned immutable memory.
-    unsafe { command.pre_exec(move || image.enter(boundary)) };
+    unsafe { command.pre_exec(move || image.enter(boundary, attach_hook)) };
     command.spawn()
 }
 
@@ -222,6 +249,40 @@ impl<R: Read + AsRawFd> Pipe<R> {
     }
 }
 
+fn wait_for_pipes<O: AsRawFd, E: AsRawFd>(stdout: &Pipe<O>, stderr: &Pipe<E>, max_wait: Duration) {
+    if max_wait.is_zero() {
+        return;
+    }
+    let mut fds = [
+        libc::pollfd {
+            fd: -1,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: -1,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let mut count = 0usize;
+    if !stdout.done {
+        fds[count].fd = stdout.reader.as_raw_fd();
+        count += 1;
+    }
+    if !stderr.done {
+        fds[count].fd = stderr.reader.as_raw_fd();
+        count += 1;
+    }
+    if count == 0 {
+        thread::sleep(max_wait);
+        return;
+    }
+    let timeout_ms = max_wait.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+    // SAFETY: fds[..count] contains valid live owned descriptors; count <= 2.
+    let _ = unsafe { libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, timeout_ms) };
+}
+
 /// Exclusive ownership of child waiting is a host requirement. In
 /// particular, an embedding SIGCHLD handler must not reap our child.
 struct Root {
@@ -239,26 +300,31 @@ impl Root {
     }
 
     fn exited_without_reaping(&self) -> io::Result<bool> {
-        // SAFETY: initialized writable siginfo for waitid. Only our owned
-        // root is queried, and WNOWAIT keeps its PID reserved.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         if self.child.is_none() || self.pid <= 1 {
             return Err(io::Error::other("root ownership lost"));
         }
-        // SAFETY: valid positive child ID and initialized output slot.
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                self.pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if result != 0 {
-            return Err(io::Error::last_os_error());
+        loop {
+            // SAFETY: initialized writable siginfo for waitid. Only our owned
+            // root is queried, and WNOWAIT keeps its PID reserved.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: valid positive child ID and initialized output slot.
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    self.pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if result == 0 {
+                // SAFETY: waitid populated child status or left the zeroed record.
+                return Ok(unsafe { info.si_pid() } == self.pid);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
         }
-        // SAFETY: waitid populated child status or left the zeroed record.
-        Ok(unsafe { info.si_pid() } == self.pid)
     }
 
     fn signal_group(&self) -> io::Result<()> {
@@ -364,12 +430,79 @@ enum Intent {
     Unknown,
 }
 
+#[cfg(target_os = "linux")]
+struct ResourceScope(Option<aer_linux_resources::Group>);
+
+#[cfg(target_os = "linux")]
+impl ResourceScope {
+    fn prepare(
+        config: Option<&ResourceGroupConfig>,
+    ) -> Result<(Self, Option<aer_linux_resources::Attachment>), bool> {
+        let Some(config) = config else {
+            return Ok((Self(None), None));
+        };
+        let Ok(mut group) = aer_linux_resources::Group::create(&config.parent, config.limits)
+        else {
+            return Err(true);
+        };
+        let Ok(attachment) = group.prepare_attachment() else {
+            let reusable = group.remove().is_ok();
+            return Err(reusable);
+        };
+        Ok((Self(Some(group)), Some(attachment)))
+    }
+
+    fn kill_members(&self) -> bool {
+        self.0.as_ref().is_none_or(|g| g.kill_members().is_ok())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|g| matches!(g.populated(), Ok(false)))
+    }
+
+    fn cleanup_after_spawn_failure(self) -> bool {
+        let Some(group) = self.0 else {
+            return true;
+        };
+        matches!(group.wait_empty(GRACE), Ok(true)) && group.remove().is_ok()
+    }
+
+    fn finalize(self, empty_observed: bool) -> bool {
+        let Some(group) = self.0 else {
+            return true;
+        };
+        empty_observed && group.remove().is_ok()
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct ResourceScope;
+
+#[cfg(target_os = "macos")]
+impl ResourceScope {
+    fn kill_members(&self) -> bool {
+        true
+    }
+
+    fn is_empty(&self) -> bool {
+        true
+    }
+
+    fn finalize(self, _empty_observed: bool) -> bool {
+        true
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn execute(
-    config: &UnixBackend,
+    program: &ApprovedProgram,
+    resource_group: Option<&ResourceGroupConfig>,
     request: &ValidatedRequest,
     control: &ExecutionControl<'_>,
 ) -> (BackendReport, bool) {
-    let Ok(mut capture) = CaptureBuffer::new(request.limits().output_bytes) else {
+    let Ok(capture) = CaptureBuffer::new(request.limits().output_bytes) else {
         return (BackendReport::NotStarted(NotStarted::SpawnFailed), true);
     };
     if let Some(intent) = stop(control) {
@@ -380,15 +513,63 @@ pub(crate) fn execute(
         };
         return (BackendReport::NotStarted(reason), true);
     }
-    let Ok(child) = launch(config, request) else {
+    let (scope, attachment) = match ResourceScope::prepare(resource_group) {
+        Ok(prepared) => prepared,
+        Err(reusable) => return (BackendReport::NotStarted(NotStarted::SpawnFailed), reusable),
+    };
+    let child = match launch(program, request, attachment) {
+        Ok(child) => child,
+        Err(_) => {
+            if scope.cleanup_after_spawn_failure() {
+                return (BackendReport::NotStarted(NotStarted::SpawnFailed), true);
+            }
+            return (
+                BackendReport::Indeterminate {
+                    output: Output::Unavailable,
+                },
+                false,
+            );
+        }
+    };
+    supervise(child, scope, capture, control)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn execute(
+    program: &ApprovedProgram,
+    request: &ValidatedRequest,
+    control: &ExecutionControl<'_>,
+) -> (BackendReport, bool) {
+    let Ok(capture) = CaptureBuffer::new(request.limits().output_bytes) else {
         return (BackendReport::NotStarted(NotStarted::SpawnFailed), true);
     };
+    if let Some(intent) = stop(control) {
+        let reason = if intent == Termination::Cancelled {
+            NotStarted::Cancelled
+        } else {
+            NotStarted::DeadlineElapsed
+        };
+        return (BackendReport::NotStarted(reason), true);
+    }
+    let Ok(child) = launch(program, request) else {
+        return (BackendReport::NotStarted(NotStarted::SpawnFailed), true);
+    };
+    supervise(child, ResourceScope, capture, control)
+}
+
+fn supervise(
+    child: NativeChild,
+    scope: ResourceScope,
+    mut capture: CaptureBuffer,
+    control: &ExecutionControl<'_>,
+) -> (BackendReport, bool) {
     let mut root = Root::new(child);
     let child = root.child.as_mut().expect("fresh owned root");
     let stdout = child.stdout.take().and_then(|pipe| Pipe::new(pipe).ok());
     let stderr = child.stderr.take().and_then(|pipe| Pipe::new(pipe).ok());
     let (Some(mut stdout), Some(mut stderr)) = (stdout, stderr) else {
-        // Root's drop owns cleanup; never report a successful launch result.
+        // Root's drop and cgroup kill own cleanup; never report success.
+        let _ = scope.kill_members();
         return (
             BackendReport::Indeterminate {
                 output: Output::Unavailable,
@@ -401,7 +582,6 @@ pub(crate) fn execute(
             stdout.drain(Stream::Stdout, &mut capture) | stderr.drain(Stream::Stderr, &mut capture);
         match root.exited_without_reaping() {
             Ok(true) => break Intent::ExitObserved,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => break Intent::Unknown,
             Ok(false) => {}
         }
@@ -409,14 +589,16 @@ pub(crate) fn execute(
             break Intent::Stop(termination);
         }
         if !progressed {
-            thread::sleep(POLL);
+            wait_for_pipes(&stdout, &stderr, POLL.min(control.remaining()));
         }
     };
 
     let may_verify_cleanup = root.signal_group().is_ok();
+    let cgroup_killed = scope.kill_members();
     let until = Instant::now() + GRACE;
     let mut status = None;
     let mut absent = false;
+    let mut cgroup_empty = false;
     loop {
         let progressed =
             stdout.drain(Stream::Stdout, &mut capture) | stderr.drain(Stream::Stderr, &mut capture);
@@ -429,20 +611,24 @@ pub(crate) fn execute(
         }
         if status.is_some() {
             absent = root.group_absent();
+            cgroup_empty = scope.is_empty();
         }
-        if absent && stdout.done && stderr.done {
+        if absent && cgroup_empty && stdout.done && stderr.done {
             break;
         }
         if Instant::now() >= until {
             break;
         }
         if !progressed {
-            thread::sleep(POLL);
+            let remaining = until.saturating_duration_since(Instant::now());
+            wait_for_pipes(&stdout, &stderr, POLL.min(remaining));
         }
     }
+    let cgroup_removed = scope.finalize(cgroup_empty);
     let output = Output::Captured(capture.finish(stdout.eof && stderr.eof));
     // EPERM on Darwin never bypasses either of these independent checks.
-    let confirmed = may_verify_cleanup && absent && status.is_some();
+    let confirmed =
+        may_verify_cleanup && cgroup_killed && absent && status.is_some() && cgroup_removed;
     let termination = match (intent, status) {
         (Intent::ExitObserved, Some(status)) => Some(Termination::Exited(reason(status))),
         (Intent::Stop(termination), _) => Some(termination),
@@ -466,6 +652,7 @@ pub(crate) fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::UnixBackend;
     use aer_protocol::{Limits, Request, Requirements};
 
     #[test]
@@ -504,8 +691,48 @@ mod tests {
         }
         .validate()
         .unwrap();
-        let error = launch_with_boundary(&config, &request, unavailable).unwrap_err();
+        let error = launch_with_hooks(
+            config.program("fixture").unwrap(),
+            &request,
+            None,
+            unavailable,
+            attach_cgroup,
+        )
+        .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ENOSYS));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_cgroup_attachment_hook_refuses_exec() {
+        fn denied(_: Option<&aer_linux_resources::Attachment>) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::EACCES))
+        }
+
+        let config = UnixBackend::new(
+            "fixture".into(),
+            std::env::current_exe().unwrap(),
+            std::env::current_dir().unwrap(),
+            vec![],
+        )
+        .unwrap();
+        let request = Request {
+            program: "fixture".into(),
+            args: vec!["--list".into()],
+            requirements: Requirements::default(),
+            limits: Limits::default(),
+        }
+        .validate()
+        .unwrap();
+        let error = launch_with_hooks(
+            config.program("fixture").unwrap(),
+            &request,
+            None,
+            descriptor_boundary,
+            denied,
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EACCES));
     }
 
     #[test]
@@ -538,7 +765,11 @@ mod tests {
         }
         .validate()
         .unwrap();
-        let mut root = Root::new(launch(&config, &request).unwrap());
+        #[cfg(target_os = "linux")]
+        let child = launch(config.program("fixture").unwrap(), &request, None).unwrap();
+        #[cfg(target_os = "macos")]
+        let child = launch(config.program("fixture").unwrap(), &request).unwrap();
+        let mut root = Root::new(child);
         // --list is bounded; read the pipe before waiting so this test
         // cannot deadlock if the harness grows a large test inventory.
         let mut output = Vec::new();

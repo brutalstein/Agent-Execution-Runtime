@@ -1,5 +1,7 @@
 //! Bounded, direct-program request validation. No shell interpretation.
 
+use std::fmt;
+
 pub const MAX_PROGRAM_BYTES: usize = 4096;
 pub const MAX_ARGUMENTS: usize = 256;
 pub const MAX_ARGUMENT_BYTES: usize = 8192;
@@ -70,6 +72,24 @@ pub enum ValidationError {
     InvalidOutputLimit,
 }
 
+impl fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::EmptyProgram => "program identifier must not be empty or whitespace-only",
+            Self::ProgramTooLong => "program identifier exceeds maximum UTF-8 byte length",
+            Self::EmbeddedNul => "program or argument contains an embedded NUL byte",
+            Self::TooManyArguments => "argument count exceeds maximum bound",
+            Self::ArgumentTooLong => "argument exceeds maximum UTF-8 byte length",
+            Self::RequestTooLarge => "aggregate request payload exceeds maximum bound",
+            Self::InvalidTimeout => "timeout must be within 1..=MAX_TIMEOUT_MS",
+            Self::InvalidOutputLimit => "output budget must be within 1..=MAX_OUTPUT_BYTES",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for ValidationError {}
+
 /// A structurally valid request is not necessarily authorized or executable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedRequest(Request);
@@ -97,7 +117,9 @@ impl Request {
             if arg.contains('\0') {
                 return Err(ValidationError::EmbeddedNul);
             }
-            bytes += arg.len();
+            bytes = bytes
+                .checked_add(arg.len())
+                .ok_or(ValidationError::RequestTooLarge)?;
             if bytes > MAX_REQUEST_BYTES {
                 return Err(ValidationError::RequestTooLarge);
             }

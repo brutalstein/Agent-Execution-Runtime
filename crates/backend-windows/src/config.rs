@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fs,
+    fmt, fs,
     os::windows::ffi::OsStrExt,
     path::{Component, Path, PathBuf, Prefix},
 };
@@ -13,18 +13,37 @@ const MAX_WINDOWS_UNITS: usize = 32_767;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigError {
     InvalidAlias,
+    DuplicateAlias,
     InvalidExecutable,
     InvalidWorkingDirectory,
     InvalidEnvironment,
     InvalidJobLimits,
 }
 
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::InvalidAlias => "invalid program alias",
+            Self::DuplicateAlias => "program alias is already approved",
+            Self::InvalidExecutable => "invalid canonical native .exe executable",
+            Self::InvalidWorkingDirectory => "invalid canonical working directory",
+            Self::InvalidEnvironment => "invalid explicit environment block",
+            Self::InvalidJobLimits => "job limits outside supported bounds",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
 /// Operator-controlled limits on ordinary members of one Windows job.
-/// Committed bytes are not a working-set, disk, or CPU quota.
+/// Committed bytes are not a working-set or disk quota; optional CPU rate
+/// is a hard percentage cap across the job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobLimits {
     active_processes: u32,
     committed_bytes: usize,
+    cpu_rate_percent: Option<u32>,
 }
 
 impl JobLimits {
@@ -38,7 +57,18 @@ impl JobLimits {
         Ok(Self {
             active_processes,
             committed_bytes,
+            cpu_rate_percent: None,
         })
+    }
+
+    /// Enforce a hard CPU cap in whole percentages (1..=100) via Windows
+    /// JobObjectCpuRateControlInformation.
+    pub fn with_cpu_rate_percent(mut self, percent: u32) -> Result<Self, ConfigError> {
+        if !(1..=100).contains(&percent) {
+            return Err(ConfigError::InvalidJobLimits);
+        }
+        self.cpu_rate_percent = Some(percent);
+        Ok(self)
     }
 
     pub fn active_processes(self) -> u32 {
@@ -48,6 +78,10 @@ impl JobLimits {
     pub fn committed_bytes(self) -> usize {
         self.committed_bytes
     }
+
+    pub fn cpu_rate_percent(self) -> Option<u32> {
+        self.cpu_rate_percent
+    }
 }
 
 impl Default for JobLimits {
@@ -55,38 +89,23 @@ impl Default for JobLimits {
         Self {
             active_processes: 64,
             committed_bytes: 1024 * 1024 * 1024,
+            cpu_rate_percent: None,
         }
     }
 }
 
-/// All executable, cwd and environment configuration is supplied by a trusted
-/// operator. Approved executables and their directories must remain trusted.
-/// This is not an executable integrity check, filesystem fence or sandbox.
-pub struct WindowsBackend {
-    alias: String,
+pub(crate) struct ApprovedProgram {
     executable: Vec<u16>,
     cwd: Vec<u16>,
     environment: Vec<u16>,
-    job_limits: JobLimits,
 }
 
-impl WindowsBackend {
-    /// Approves one native EXE with standard CRT-style argv parsing. No PATH
-    /// lookup, shell expansion, batch files or inherited environment block.
-    pub fn new(
-        alias: String,
+impl ApprovedProgram {
+    fn new(
         executable: PathBuf,
         cwd: PathBuf,
         environment: Vec<(String, String)>,
     ) -> Result<Self, ConfigError> {
-        if alias.is_empty()
-            || alias.len() > 128
-            || !alias
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err(ConfigError::InvalidAlias);
-        }
         let executable = canonical_drive_path(&executable).ok_or(ConfigError::InvalidExecutable)?;
         if !executable.is_file()
             || !executable
@@ -101,23 +120,10 @@ impl WindowsBackend {
             return Err(ConfigError::InvalidWorkingDirectory);
         }
         Ok(Self {
-            alias,
             executable: wide_path(&executable).ok_or(ConfigError::InvalidExecutable)?,
             cwd: wide_path(&cwd).ok_or(ConfigError::InvalidWorkingDirectory)?,
             environment: environment_block(environment)?,
-            job_limits: JobLimits::default(),
         })
-    }
-
-    /// Replace default limits using validated, trusted operator settings.
-    #[must_use]
-    pub fn with_job_limits(mut self, limits: JobLimits) -> Self {
-        self.job_limits = limits;
-        self
-    }
-
-    pub fn job_limits(&self) -> JobLimits {
-        self.job_limits
     }
 
     pub(crate) fn executable(&self) -> &[u16] {
@@ -154,7 +160,81 @@ impl WindowsBackend {
     }
 }
 
+fn validate_alias(alias: &str) -> Result<(), ConfigError> {
+    if alias.is_empty()
+        || alias.len() > 128
+        || !alias
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(ConfigError::InvalidAlias);
+    }
+    Ok(())
+}
+
+/// All executable, cwd and environment configuration is supplied by a trusted
+/// operator. Approved executables and their directories must remain trusted.
+/// This is not an executable integrity check, filesystem fence or sandbox.
+pub struct WindowsBackend {
+    programs: BTreeMap<String, ApprovedProgram>,
+    job_limits: JobLimits,
+}
+
+impl WindowsBackend {
+    /// Approves one native EXE with standard CRT-style argv parsing. No PATH
+    /// lookup, shell expansion, batch files or inherited environment block.
+    pub fn new(
+        alias: String,
+        executable: PathBuf,
+        cwd: PathBuf,
+        environment: Vec<(String, String)>,
+    ) -> Result<Self, ConfigError> {
+        let backend = Self {
+            programs: BTreeMap::new(),
+            job_limits: JobLimits::default(),
+        };
+        backend.approve(alias, executable, cwd, environment)
+    }
+
+    /// Approve an additional distinct program alias with its own canonical
+    /// executable, canonical working directory and explicit environment.
+    pub fn approve(
+        mut self,
+        alias: String,
+        executable: PathBuf,
+        cwd: PathBuf,
+        environment: Vec<(String, String)>,
+    ) -> Result<Self, ConfigError> {
+        validate_alias(&alias)?;
+        if self.programs.contains_key(&alias) {
+            return Err(ConfigError::DuplicateAlias);
+        }
+        let program = ApprovedProgram::new(executable, cwd, environment)?;
+        self.programs.insert(alias, program);
+        Ok(self)
+    }
+
+    /// Replace default limits using validated, trusted operator settings.
+    #[must_use]
+    pub fn with_job_limits(mut self, limits: JobLimits) -> Self {
+        self.job_limits = limits;
+        self
+    }
+
+    pub fn job_limits(&self) -> JobLimits {
+        self.job_limits
+    }
+
+    pub(crate) fn program(&self, alias: &str) -> Option<&ApprovedProgram> {
+        self.programs.get(alias)
+    }
+}
+
 impl Backend for WindowsBackend {
+    fn identity(&self) -> &'static str {
+        "aer-backend-windows"
+    }
+
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
             direct_exec: true,
@@ -168,10 +248,10 @@ impl Backend for WindowsBackend {
     }
 
     fn authorize(&self, request: &ValidatedRequest) -> Result<(), AuthorizationError> {
-        if request.program() != self.alias {
-            return Err(AuthorizationError::ProgramNotAllowed);
-        }
-        self.command_line(request.args()).map(|_| ())
+        let program = self
+            .program(request.program())
+            .ok_or(AuthorizationError::ProgramNotAllowed)?;
+        program.command_line(request.args()).map(|_| ())
     }
 
     fn execute(
@@ -179,10 +259,13 @@ impl Backend for WindowsBackend {
         request: &ValidatedRequest,
         control: &ExecutionControl<'_>,
     ) -> BackendReport {
-        if self.authorize(request).is_err() {
+        let Some(program) = self.program(request.program()) else {
+            return BackendReport::NotStarted(NotStarted::SpawnFailed);
+        };
+        if program.command_line(request.args()).is_err() {
             return BackendReport::NotStarted(NotStarted::SpawnFailed);
         }
-        crate::native::execute(self, request, control)
+        crate::native::execute(program, self.job_limits, request, control)
     }
 }
 
@@ -273,8 +356,28 @@ mod tests {
         let limits = JobLimits::default();
         assert_eq!(limits.active_processes(), 64);
         assert_eq!(limits.committed_bytes(), 1024 * 1024 * 1024);
+        assert_eq!(limits.cpu_rate_percent(), None);
         assert!(JobLimits::new(1, 16 * 1024 * 1024).is_ok());
         assert!(JobLimits::new(1024, 512 * 1024 * 1024).is_ok());
+        assert_eq!(
+            limits.with_cpu_rate_percent(1).unwrap().cpu_rate_percent(),
+            Some(1)
+        );
+        assert_eq!(
+            limits
+                .with_cpu_rate_percent(100)
+                .unwrap()
+                .cpu_rate_percent(),
+            Some(100)
+        );
+        assert_eq!(
+            limits.with_cpu_rate_percent(0),
+            Err(ConfigError::InvalidJobLimits)
+        );
+        assert_eq!(
+            limits.with_cpu_rate_percent(101),
+            Err(ConfigError::InvalidJobLimits)
+        );
         assert_eq!(
             JobLimits::new(0, 1024 * 1024 * 1024),
             Err(ConfigError::InvalidJobLimits)

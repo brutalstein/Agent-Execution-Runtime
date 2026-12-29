@@ -53,14 +53,36 @@ Gate: unchanged complete matrix, real file/socket negative tests on
 both Unix platforms, session identity and removed-cwd regressions.
 No generic IPC or filesystem sandbox claim.
 
-## Phase 2c: Linux cgroup v2 resource primitives (candidate)
+## Phase 2c: Linux cgroup v2 resource primitives (verified)
 
 A separate crate configures and verifies finite CPU, memory and task
-limits in a fresh explicitly delegated group. Real kernel probes must
-pass as an ordinary user in a transient delegated service. No runtime
-capability claim yet. Next: integrate one-shot pre-exec attachment,
-owned group cleanup and receipts, then enforce workload inability to
-modify its own group or escape the resource boundary.
+limits in a fresh explicitly delegated group. Real kernel probes pass
+as an ordinary user in a transient delegated service.
+
+## Phase 2d: runtime resource integration, multi-program allowlists and supervisor hardening (candidate)
+
+- Integrate `aer-linux-resources` optionally into `UnixBackend` on
+  Linux with one-shot pre-exec attachment, `cgroup.kill` cleanup,
+  `populated=0` verification, mandatory group removal and quarantine
+  on unconfirmed cleanup, while keeping capability declarations honest.
+- Add operator-configured multi-program allowlists (`approve`) on both
+  Windows and Unix backends with duplicate-alias rejection.
+- Add Windows Job Object CPU hard-cap (`with_cpu_rate_percent`),
+  `DIE_ON_UNHANDLED_EXCEPTION` and `JobObjectBasicUIRestrictions` with
+  readback verification, checked `TerminateJobObject`, concurrent job
+  isolation tests and timeout-inclusive handle-leak regression.
+- Harden Unix supervision with `EINTR`-safe `waitid`, `poll()`-driven
+  pipe readiness, and injected cgroup attachment failure tests.
+- Enforce `ExecutionState::transition` in `Runtime::execute`, add
+  `Display`/`Error` implementations across protocol/runtime/backend
+  errors, record `backend_id`/control flags on `Receipt`, and track
+  loss-aware `stdout_total_bytes`/`stderr_total_bytes`/`discarded_bytes`.
+- Gate: full four-platform CI matrix (`ubuntu-24.04`, `windows-2025`,
+  `windows-11-arm`, `macos-15`) plus six end-to-end delegated Linux
+  cgroup v2 runtime probes including session-escaping (`setsid`)
+  descendant cleanup and cgroup FD non-inheritance. Next: privilege
+  separation / namespace isolation so workloads cannot modify their
+  own cgroup control files or host filesystem/network.
 
 ## Phase 2: verified isolation and portability
 

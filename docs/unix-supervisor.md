@@ -105,6 +105,29 @@ hosts are not claimed. The _np cwd API is available since macOS 10.15
 and is used to retain compatibility with macOS 15 rather than
 requiring the macOS 26 standard addchdir symbol.
 
+## Phase 2d: multi-program allowlists, supervisor hardening and Linux cgroup integration
+
+Operators may approve multiple distinct program aliases via `approve`,
+each with its own canonical native executable, canonical working
+directory and explicit environment; duplicate aliases are rejected.
+The supervisor retries `waitid` on `EINTR` (including inside
+`signal_group`) and waits on open pipe descriptors using `libc::poll`
+bounded by `POLL.min(control.remaining())` so output and EOF wake up
+promptly without weakening cancellation or deadline checks.
+
+On Linux, operators may additionally attach an exclusively delegated
+cgroup v2 parent and `ResourceLimits` via `with_resource_group`. Each
+launch creates a fresh delegated leaf, attaches the forked child
+pre-exec via async-signal-safe `cgroup.procs` write before
+`close_range` and `execve`, triggers `cgroup.kill` alongside group
+signaling during cleanup, verifies `populated=0`, and requires
+successful nonrecursive group removal before returning
+`Cleanup::Confirmed`. Any unconfirmed cleanup or failed group removal
+quarantines the backend. Capability declarations remain unchanged
+(`cooperative_process_group`, no sandbox claim) because a same-UID
+workload with access to cgroup control files remains outside the trust
+model. See docs/linux-resources.md.
+
 Run the same real file/socket inheritance positive and negative
 controls on Linux and macOS. The control forces ordinary fork/exec,
 then AER must suppress the descriptors eight times with unchanged

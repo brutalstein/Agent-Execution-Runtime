@@ -1,6 +1,8 @@
 //! Pure admission decision. Backend capability declarations must be verified
 //! by conformance tests before a real executor is trusted.
 
+use std::fmt;
+
 use crate::{Isolation, Network, ValidatedRequest};
 
 /// All capabilities default to unsupported. Limits of zero mean unsupported.
@@ -37,6 +39,28 @@ pub enum AdmissionError {
     TimeoutUnsupported,
     OutputLimitUnsupported,
 }
+
+impl fmt::Display for AdmissionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::TrustedLocalForbidden => "operator policy forbids trusted-local execution",
+            Self::NetworkInheritForbidden => "operator policy forbids inherited network access",
+            Self::DirectExecUnsupported => "backend does not support direct execution",
+            Self::ProcessTreeCleanupUnsupported => {
+                "backend lacks required process-tree or authorized cooperative group cleanup"
+            }
+            Self::FilesystemIsolationUnsupported => {
+                "backend does not support required filesystem isolation"
+            }
+            Self::NetworkDenyUnsupported => "backend does not support required network denial",
+            Self::TimeoutUnsupported => "requested timeout exceeds backend capability",
+            Self::OutputLimitUnsupported => "requested output budget exceeds backend capability",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for AdmissionError {}
 
 /// Does not launch a process. Successful admission is not a sandbox proof.
 pub fn admit(

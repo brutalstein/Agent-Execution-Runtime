@@ -103,6 +103,35 @@ fn main() -> std::io::Result<()> {
             drop(child);
             Ok(())
         }
+        Some("env-tag") => {
+            let value = env::var("AER_FIXTURE_VALUE").unwrap();
+            let marker = fs::read_to_string("cwd-marker")?;
+            println!("{value}:{marker}");
+            Ok(())
+        }
+        Some("cpu-burn") => {
+            let end = std::time::Instant::now() + Duration::from_millis(150);
+            let mut acc = 0_u64;
+            while std::time::Instant::now() < end {
+                for _ in 0..4096 {
+                    acc = std::hint::black_box(acc.wrapping_add(1));
+                }
+            }
+            println!("{acc}");
+            Ok(())
+        }
+        Some("gate-exit") => {
+            fs::write("child-ready", b"ready")?;
+            let until = std::time::Instant::now() + Duration::from_secs(8);
+            while !std::path::Path::new("release").is_file() {
+                if std::time::Instant::now() >= until {
+                    process::exit(9);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            println!("independent");
+            Ok(())
+        }
         Some("sleep") => {
             thread::sleep(Duration::from_secs(30));
             Ok(())

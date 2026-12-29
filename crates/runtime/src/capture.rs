@@ -15,12 +15,23 @@ pub enum Stream {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidCaptureLimit;
 
+impl fmt::Display for InvalidCaptureLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("capture limit must be within 1..=MAX_OUTPUT_BYTES")
+    }
+}
+
+impl std::error::Error for InvalidCaptureLimit {}
+
 /// One combined retention budget for both streams. The order of calls to
 /// push determines which bytes fit. No cross-stream order is inferred.
 pub struct CaptureBuffer {
     limit: usize,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    stdout_total_bytes: u64,
+    stderr_total_bytes: u64,
+    discarded_bytes: u64,
     truncated: bool,
 }
 
@@ -29,6 +40,9 @@ pub struct CaptureBuffer {
 pub struct CapturedOutput {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    stdout_total_bytes: u64,
+    stderr_total_bytes: u64,
+    discarded_bytes: u64,
     truncated: bool,
     streams_complete: bool,
 }
@@ -42,18 +56,32 @@ impl CaptureBuffer {
             limit,
             stdout: Vec::new(),
             stderr: Vec::new(),
+            stdout_total_bytes: 0,
+            stderr_total_bytes: 0,
+            discarded_bytes: 0,
             truncated: false,
         })
     }
 
     pub fn push(&mut self, stream: Stream, bytes: &[u8]) {
+        let len_u64 = bytes.len() as u64;
         let remaining = self.limit - self.stdout.len() - self.stderr.len();
         let kept = remaining.min(bytes.len());
         match stream {
-            Stream::Stdout => self.stdout.extend_from_slice(&bytes[..kept]),
-            Stream::Stderr => self.stderr.extend_from_slice(&bytes[..kept]),
+            Stream::Stdout => {
+                self.stdout_total_bytes = self.stdout_total_bytes.saturating_add(len_u64);
+                self.stdout.extend_from_slice(&bytes[..kept]);
+            }
+            Stream::Stderr => {
+                self.stderr_total_bytes = self.stderr_total_bytes.saturating_add(len_u64);
+                self.stderr.extend_from_slice(&bytes[..kept]);
+            }
         }
-        self.truncated |= kept < bytes.len();
+        let dropped = bytes.len() - kept;
+        if dropped > 0 {
+            self.discarded_bytes = self.discarded_bytes.saturating_add(dropped as u64);
+            self.truncated = true;
+        }
     }
 
     /// Pass true only when both output streams were observed to reach EOF
@@ -62,6 +90,9 @@ impl CaptureBuffer {
         CapturedOutput {
             stdout: self.stdout,
             stderr: self.stderr,
+            stdout_total_bytes: self.stdout_total_bytes,
+            stderr_total_bytes: self.stderr_total_bytes,
+            discarded_bytes: self.discarded_bytes,
             truncated: self.truncated,
             streams_complete,
         }
@@ -79,6 +110,18 @@ impl CapturedOutput {
 
     pub fn retained_bytes(&self) -> usize {
         self.stdout.len() + self.stderr.len()
+    }
+
+    pub fn stdout_total_bytes(&self) -> u64 {
+        self.stdout_total_bytes
+    }
+
+    pub fn stderr_total_bytes(&self) -> u64 {
+        self.stderr_total_bytes
+    }
+
+    pub fn discarded_bytes(&self) -> u64 {
+        self.discarded_bytes
     }
 
     pub fn truncated(&self) -> bool {
@@ -100,6 +143,9 @@ impl fmt::Debug for CapturedOutput {
         f.debug_struct("CapturedOutput")
             .field("stdout_bytes", &self.stdout.len())
             .field("stderr_bytes", &self.stderr.len())
+            .field("stdout_total_bytes", &self.stdout_total_bytes)
+            .field("stderr_total_bytes", &self.stderr_total_bytes)
+            .field("discarded_bytes", &self.discarded_bytes)
             .field("truncated", &self.truncated)
             .field("streams_complete", &self.streams_complete)
             .finish()
@@ -128,6 +174,9 @@ mod tests {
         assert_eq!(output.stdout(), &[0, 255]);
         assert_eq!(output.stderr(), b"abc");
         assert_eq!(output.retained_bytes(), 5);
+        assert_eq!(output.stdout_total_bytes(), 9);
+        assert_eq!(output.stderr_total_bytes(), 4);
+        assert_eq!(output.discarded_bytes(), 8);
         assert!(output.truncated());
         assert!(output.streams_complete());
         assert!(!output.is_lossless());
@@ -170,6 +219,12 @@ mod tests {
                 let joined = [output.stdout(), output.stderr()].concat();
                 assert_eq!(joined, data[..limit.min(data.len())]);
                 assert_eq!(output.truncated(), limit < data.len());
+                assert_eq!(output.stdout_total_bytes(), split as u64);
+                assert_eq!(output.stderr_total_bytes(), (data.len() - split) as u64);
+                assert_eq!(
+                    output.retained_bytes() as u64 + output.discarded_bytes(),
+                    data.len() as u64
+                );
             }
         }
     }

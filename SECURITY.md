@@ -36,10 +36,16 @@ untrusted callers.
 
 ## Linux resource groups
 
-The Phase 2c candidate manages fresh cgroup v2 leaves in an explicit
-trusted delegated subtree. It is not connected to the runtime yet.
-Kernel resource limits do not confine malicious same-UID workloads
-with access to cgroup control files. Do not expose the primitive as an
-agent-selected path or attachment operation. Never use the system root
-cgroup or attach an arbitrary PID. Treat incomplete cleanup as an
-operator-visible failure. See docs/linux-resources.md.
+`aer-linux-resources` manages fresh cgroup v2 leaves in an explicit
+trusted delegated subtree, and `aer-backend-unix` optionally integrates
+it on Linux via operator-supplied `with_resource_group`.
+Kernel resource limits and `cgroup.kill` do not confine malicious
+same-UID workloads with access to cgroup control files. Do not expose
+the primitive as an agent-selected path or attachment operation. Never
+use the system root cgroup or attach an arbitrary PID. Treat incomplete
+cleanup or failed group removal as an operator-visible failure and
+quarantine the backend. See docs/linux-resources.md.
+
+Windows Job Object UI restrictions (`JobObjectBasicUIRestrictions`),
+`DIE_ON_UNHANDLED_EXCEPTION` and CPU hard caps are defense-in-depth
+hardening for trusted-local jobs, not a security sandbox.

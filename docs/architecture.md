@@ -71,3 +71,40 @@ mock cgroup filesystem. Keep the existing Unix supervisor unchanged
 until attachment/cleanup integration and its failure semantics have
 their own tests. Delegation is not a sandbox; a same-UID workload with
 cgroup write access is outside the future containment guarantee.
+
+## ADR-0013: Multi-program operator allowlists and Phase 2d Linux cgroup integration
+
+Allow operators to approve multiple distinct program aliases on a
+single Windows or Unix backend instance via `approve`, each with its
+own canonical native executable, canonical working directory and
+explicit environment, rejecting duplicate aliases. Requests still
+cannot supply paths, PATH lookups or environment entries.
+
+Integrate `aer-linux-resources` optionally into `UnixBackend` on Linux
+(`with_resource_group`). Each launch creates a fresh delegated cgroup
+v2 leaf, attaches the forked child pre-exec via one-shot
+async-signal-safe `cgroup.procs` write before `close_range` and
+`execve`, kills all members via `cgroup.kill` on completion or stop,
+requires `populated=0` and successful nonrecursive removal before
+reporting `Cleanup::Confirmed`, and quarantines the backend on any
+unconfirmed cleanup. Keep `capabilities()` honest: `cooperative_process_group`
+remains required and `process_tree_cleanup` remains false because a
+same-UID workload with cgroup write access can still escape.
+
+Drive `Runtime::execute` through `ExecutionState::transition`, record
+`backend_id`, `state`, observed control signals and loss-aware byte
+accounting (`stdout_total_bytes`, `stderr_total_bytes`,
+`discarded_bytes`) on `Receipt`.
+
+## ADR-0014: Windows Job Object CPU hard-cap and desktop hardening
+
+Extend `JobLimits` with an optional operator-configured CPU percentage
+hard cap (`with_cpu_rate_percent`, 1–100%) applied and read back via
+`JobObjectCpuRateControlInformation`. Always set and read back
+`JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION` (preventing WER crash
+dialogs from hanging supervised children) and
+`JobObjectBasicUIRestrictions` (clipboard, desktop, display, handles,
+global atoms, system parameters and `ExitWindows` restrictions). Check
+`TerminateJobObject` results during cleanup. These remain
+defense-in-depth hardening for trusted-local jobs, not a security
+sandbox.
