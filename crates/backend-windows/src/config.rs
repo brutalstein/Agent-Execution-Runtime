@@ -3,6 +3,7 @@ use std::{
     fmt, fs,
     os::windows::ffi::OsStrExt,
     path::{Component, Path, PathBuf, Prefix},
+    sync::Arc,
 };
 
 use aer_protocol::{BackendCapabilities, MAX_OUTPUT_BYTES, MAX_TIMEOUT_MS, ValidatedRequest};
@@ -97,6 +98,7 @@ impl Default for JobLimits {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ApprovedProgram {
     executable: Vec<u16>,
     cwd: Vec<u16>,
@@ -141,8 +143,39 @@ impl ApprovedProgram {
         &self.environment
     }
 
+    /// Zero-allocation check that the encoded Windows UTF-16 command line fits
+    /// within the Win32 `CreateProcessW` 32,767 UTF-16 unit limit.
+    pub(crate) fn command_line_fits(&self, args: &[String]) -> bool {
+        let mut units = self.executable.len() + 1; // quotes around exe (-1 NUL + 2 quotes)
+        if units >= MAX_WINDOWS_UNITS {
+            return false;
+        }
+        for arg in args {
+            units += 3; // leading space + surrounding quotes
+            let mut slashes = 0usize;
+            for unit in arg.encode_utf16() {
+                if unit == b'\\' as u16 {
+                    slashes += 1;
+                    continue;
+                }
+                if unit == b'"' as u16 {
+                    units += slashes * 2 + 2;
+                } else {
+                    units += slashes + 1;
+                }
+                slashes = 0;
+            }
+            units += slashes * 2;
+            if units >= MAX_WINDOWS_UNITS {
+                return false;
+            }
+        }
+        units < MAX_WINDOWS_UNITS
+    }
+
     pub(crate) fn command_line(&self, args: &[String]) -> Result<Vec<u16>, AuthorizationError> {
-        let mut line = Vec::new();
+        let est = self.executable.len() + 2 + args.iter().map(|a| a.len() + 4).sum::<usize>();
+        let mut line = Vec::with_capacity(est.min(MAX_WINDOWS_UNITS));
         // The executable path cannot contain a quote. Its terminating NUL
         // is removed before encoding argv[0].
         line.push(b'"' as u16);
@@ -188,7 +221,7 @@ pub(crate) fn to_configured_limits(limits: JobLimits) -> ConfiguredResourceLimit
 /// operator. Approved executables and their directories must remain trusted.
 /// This is not an executable integrity check, filesystem fence or sandbox.
 pub struct WindowsBackend {
-    programs: BTreeMap<String, ApprovedProgram>,
+    programs: Arc<BTreeMap<String, ApprovedProgram>>,
     job_limits: JobLimits,
     unavailable: bool,
 }
@@ -203,7 +236,7 @@ impl WindowsBackend {
         environment: Vec<(String, String)>,
     ) -> Result<Self, ConfigError> {
         let backend = Self {
-            programs: BTreeMap::new(),
+            programs: Arc::new(BTreeMap::new()),
             job_limits: JobLimits::default(),
             unavailable: false,
         };
@@ -224,8 +257,22 @@ impl WindowsBackend {
             return Err(ConfigError::DuplicateAlias);
         }
         let program = ApprovedProgram::new(executable, cwd, environment)?;
-        self.programs.insert(alias, program);
+        Arc::make_mut(&mut self.programs).insert(alias, program);
         Ok(self)
+    }
+
+    /// Clone an unquarantined backend handle sharing its validated immutable
+    /// program table in O(1) without re-running filesystem canonicalization.
+    /// Fails closed if this backend instance has been quarantined.
+    pub fn try_clone_session(&self) -> Result<Self, AuthorizationError> {
+        if self.unavailable {
+            return Err(AuthorizationError::BackendUnavailable);
+        }
+        Ok(Self {
+            programs: Arc::clone(&self.programs),
+            job_limits: self.job_limits,
+            unavailable: false,
+        })
     }
 
     /// Replace default limits using validated, trusted operator settings.
@@ -283,7 +330,10 @@ impl Backend for WindowsBackend {
         let program = self
             .program(request.program())
             .ok_or(AuthorizationError::ProgramNotAllowed)?;
-        program.command_line(request.args()).map(|_| ())
+        if !program.command_line_fits(request.args()) {
+            return Err(AuthorizationError::ArgumentsUnsupported);
+        }
+        Ok(())
     }
 
     fn execute(
@@ -312,14 +362,14 @@ impl Backend for WindowsBackend {
                 resources: ResourceEvidence::requested_not_started(Some(requested)),
             };
         };
-        if program.command_line(request.args()).is_err() {
+        let Ok(command) = program.command_line(request.args()) else {
             return BackendOutcome {
                 report: BackendReport::NotStarted(NotStarted::SpawnFailed),
                 resources: ResourceEvidence::requested_not_started(Some(requested)),
             };
-        }
+        };
         let (outcome, reusable) =
-            crate::native::execute(program, self.job_limits, request, control);
+            crate::native::execute(program, self.job_limits, command, request, control);
         self.unavailable = !reusable;
         outcome
     }

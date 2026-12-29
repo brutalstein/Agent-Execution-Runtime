@@ -43,7 +43,7 @@ use windows_sys::Win32::{
         Memory::{GetProcessHeap, HeapAlloc, HeapFree},
         Pipes::{CreatePipe, PeekNamedPipe},
         Threading::{
-            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+            CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
             GetProcessId, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
             OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
@@ -61,7 +61,8 @@ use crate::{
 
 const POLL: Duration = Duration::from_millis(2);
 const CLEANUP_GRACE: Duration = Duration::from_secs(2);
-const CHUNK: usize = 16 * 1024;
+const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
+const CHUNK: usize = 64 * 1024;
 // Matches the validated maximum active-process quota. A larger or
 // incomplete native list is an evidence failure, never truncated.
 const MAX_JOB_MEMBERS: usize = 1024;
@@ -85,7 +86,7 @@ fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     };
     let (mut reader, mut writer) = (null_mut(), null_mut());
     // SAFETY: writable handle slots and initialized security attributes.
-    if unsafe { CreatePipe(&mut reader, &mut writer, &attributes, 0) } == 0 {
+    if unsafe { CreatePipe(&mut reader, &mut writer, &attributes, PIPE_BUFFER_BYTES) } == 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: successful CreatePipe returned two distinct owned handles.
@@ -505,7 +506,7 @@ fn launch_with_hooks(
             null(),
             1,
             CREATE_SUSPENDED
-                | CREATE_NO_WINDOW
+                | DETACHED_PROCESS
                 | CREATE_UNICODE_ENVIRONMENT
                 | EXTENDED_STARTUPINFO_PRESENT,
             program.environment().as_ptr().cast(),
@@ -709,7 +710,21 @@ impl Child {
             if !progressed {
                 let remaining = until.saturating_duration_since(Instant::now());
                 if !remaining.is_zero() {
-                    thread::sleep(POLL.min(remaining));
+                    let wait_ms = POLL.min(remaining).as_millis().clamp(1, u32::MAX as u128) as u32;
+                    if !exited {
+                        // SAFETY: owned process handle; wakes immediately on exit.
+                        unsafe { WaitForSingleObject(raw(&self.process), wait_ms) };
+                    } else if let Ok(handles) = &members
+                        && let Some(live) = handles.iter().find(|h| {
+                            // SAFETY: retained live handle, nonblocking status check.
+                            unsafe { WaitForSingleObject(raw(h), 0) != WAIT_OBJECT_0 }
+                        })
+                    {
+                        // SAFETY: retained live member handle; wakes immediately on exit.
+                        unsafe { WaitForSingleObject(raw(live), wait_ms) };
+                    } else {
+                        thread::sleep(POLL.min(remaining));
+                    }
                 }
             }
         }
@@ -737,15 +752,24 @@ fn stop_intent(control: &ExecutionControl<'_>) -> Option<Termination> {
 pub(crate) fn execute(
     program: &ApprovedProgram,
     job_limits: JobLimits,
+    command: Vec<u16>,
     request: &ValidatedRequest,
     control: &ExecutionControl<'_>,
 ) -> (BackendOutcome, bool) {
-    execute_with_hooks(program, job_limits, request, control, &default_hooks())
+    execute_with_hooks(
+        program,
+        job_limits,
+        Some(command),
+        request,
+        control,
+        &default_hooks(),
+    )
 }
 
 fn execute_with_hooks(
     program: &ApprovedProgram,
     job_limits: JobLimits,
+    prebuilt_command: Option<Vec<u16>>,
     request: &ValidatedRequest,
     control: &ExecutionControl<'_>,
     hooks: &NativeHooks<'_>,
@@ -760,14 +784,20 @@ fn execute_with_hooks(
             true,
         );
     };
-    let Ok(command) = program.command_line(request.args()) else {
-        return (
-            BackendOutcome {
-                report: BackendReport::NotStarted(NotStarted::SpawnFailed),
-                resources: ResourceEvidence::requested_not_started(Some(requested)),
-            },
-            true,
-        );
+    let command = match prebuilt_command {
+        Some(cmd) => cmd,
+        None => match program.command_line(request.args()) {
+            Ok(cmd) => cmd,
+            Err(_) => {
+                return (
+                    BackendOutcome {
+                        report: BackendReport::NotStarted(NotStarted::SpawnFailed),
+                        resources: ResourceEvidence::requested_not_started(Some(requested)),
+                    },
+                    true,
+                );
+            }
+        },
     };
     if let Some(stop) = stop_intent(control) {
         return (
@@ -838,7 +868,11 @@ fn execute_with_hooks(
             if !progressed {
                 let remaining = control.remaining();
                 if !remaining.is_zero() {
-                    thread::sleep(POLL.min(remaining));
+                    let wait_ms = POLL.min(remaining).as_millis().clamp(1, u32::MAX as u128) as u32;
+                    // SAFETY: owned process handle; wakes immediately when the child
+                    // exits instead of waiting for the Windows 15.6ms sleep tick, while
+                    // bounding wait time so large pipe writes and cancellations are serviced.
+                    unsafe { WaitForSingleObject(raw(&child.process), wait_ms) };
                 }
             }
         }
@@ -936,6 +970,7 @@ mod tests {
         let (outcome, reusable) = execute_with_hooks(
             backend.program("self").unwrap(),
             backend.job_limits(),
+            None,
             &req,
             &control,
             &hooks,
@@ -964,6 +999,7 @@ mod tests {
         let (outcome, reusable) = execute_with_hooks(
             backend.program("self").unwrap(),
             backend.job_limits(),
+            None,
             &req,
             &control,
             &hooks,
@@ -995,6 +1031,7 @@ mod tests {
         let (outcome, reusable) = execute_with_hooks(
             backend.program("self").unwrap(),
             backend.job_limits(),
+            None,
             &req,
             &control,
             &hooks,
@@ -1025,6 +1062,7 @@ mod tests {
         let (outcome, reusable) = execute_with_hooks(
             backend.program("self").unwrap(),
             backend.job_limits(),
+            None,
             &req,
             &control,
             &hooks,
@@ -1060,6 +1098,7 @@ mod tests {
         let (outcome, reusable) = execute_with_hooks(
             backend.program("self").unwrap(),
             backend.job_limits(),
+            None,
             &req,
             &control,
             &hooks,

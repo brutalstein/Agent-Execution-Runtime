@@ -277,7 +277,7 @@ mod linux {
             let gone = ws.0.join("gone-probe");
             fs::copy(&exe, &gone)?;
             let limits = ResourceLimits::new(1000, 256 * MIB, 8)?;
-            let backend = UnixBackend::new("good".into(), exe, ws.0.clone(), vec![])
+            let backend = UnixBackend::new("good".into(), exe.clone(), ws.0.clone(), vec![])
                 .map_err(io::Error::other)?
                 .approve("gone".into(), gone.clone(), ws.0.clone(), vec![])
                 .map_err(io::Error::other)?
@@ -306,7 +306,44 @@ mod linux {
             assert_eq!(count_aer_cgroups(parent)?, 0);
         }
         println!("PASS runtime spawn failure: empty cgroup removed and backend reusable");
-        println!("PASS all six delegated Linux cgroup v2 runtime probes");
+
+        // 7. Pre-launch cancellation and live timeout with an actual delegated
+        // resource group leave zero leaked cgroups and preserve reusability.
+        {
+            let ws = Workspace::new()?;
+            let limits = ResourceLimits::new(1000, 256 * MIB, 8)?;
+            let backend = UnixBackend::new("probe".into(), exe, ws.0.clone(), vec![])
+                .map_err(io::Error::other)?
+                .with_resource_group(parent.to_path_buf(), limits)
+                .map_err(io::Error::other)?;
+            let mut runtime = Runtime::new(backend, policy());
+
+            let cancelled = CancellationToken::default();
+            cancelled.cancel();
+            let pre = runtime
+                .execute(req("probe", &["--fixture-noop"], 10_000, 64), &cancelled)
+                .map_err(io::Error::other)?;
+            assert_eq!(pre.outcome(), Outcome::NotStarted(NotStarted::Cancelled));
+            assert_eq!(pre.cleanup(), CleanupEvidence::NotApplicable);
+            assert_eq!(pre.resources().observed, MetricObservation::Unavailable);
+            assert_eq!(count_aer_cgroups(parent)?, 0);
+
+            let timed = runtime
+                .execute(req("probe", &["--fixture-sleep"], 300, 64), &token)
+                .map_err(io::Error::other)?;
+            assert_eq!(timed.outcome(), Outcome::Terminated(Termination::TimedOut));
+            assert_eq!(timed.cleanup(), CleanupEvidence::Confirmed);
+            assert_eq!(timed.resources().config_status, ConfigStatus::Configured);
+            assert_eq!(count_aer_cgroups(parent)?, 0);
+
+            let after = runtime
+                .execute(req("probe", &["--fixture-noop"], 10_000, 64), &token)
+                .map_err(io::Error::other)?;
+            assert!(after.outcome().exited_zero(), "{after:?}");
+            assert_eq!(count_aer_cgroups(parent)?, 0);
+        }
+        println!("PASS runtime cgroup cancellation/timeout: zero leaked cgroups and reusable");
+        println!("PASS all seven delegated Linux cgroup v2 runtime probes");
         Ok(())
     }
 
@@ -316,6 +353,10 @@ mod linux {
             .expect("delegated parent or fixture mode");
         match arg.to_str() {
             Some("--fixture-noop") => Ok(()),
+            Some("--fixture-sleep") => {
+                thread::sleep(Duration::from_secs(15));
+                Ok(())
+            }
             Some("--fixture-fork") => {
                 let result = Command::new(env::current_exe()?)
                     .arg("--fixture-noop")

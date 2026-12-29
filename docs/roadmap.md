@@ -83,31 +83,59 @@ as an ordinary user in a transient delegated service.
   descendant cleanup and cgroup FD non-inheritance. (Verified on `main`
   commit `4d56201`.)
 
-## Phase 2e: runtime reliability & failure-safety hardening (local candidate)
+## Phase 2e: runtime reliability & failure-safety hardening (verified)
 
-- Make Linux cgroup lifecycle failure-safe with exact-once ownership
-  release (`OwnershipToken`), explicit partial-init cleanup and
-  `CreateError` propagation (no silent leak or duplicate `Drop`).
-- Recheck cancellation and deadline after resource/pipe/attribute
-  preparation and immediately before OS spawn across Linux, macOS, and
-  Windows; safely dispose prepared unused resources or quarantine on
-  disposal failure.
-- Strengthen exceptional post-launch cleanup (`exceptional_cleanup` on
-  Unix pipe setup failure, non-aborting reap failures during cgroup
-  cleanup, Windows backend quarantine on unconfirmed/indeterminate
-  outcomes, duplicate cleanup prevention).
-- Add structured, backward-compatible `CleanupEvidence` and
-  `ResourceEvidence` on `Receipt` separating requested limits,
-  configured/failed status, and observed counters (Linux cgroup v2
-  counters captured before removal; Windows job CPU accounting as
-  `Partial`; unsupported counters remain `None`/`Unavailable`).
-- Add narrow deterministic failure-injection tests across `runtime`,
-  `linux-resources`, `backend-windows`, and `backend-unix`.
-- Gate: local Windows x64 verification complete; Linux, macOS, and
-  Windows ARM64 native tests and real Linux delegated cgroup probes
-  remain unverified until executed on those platforms / CI. Next:
-  privilege separation / namespace isolation, then public CLI execution
-  and MCP adapter.
+Verified on `main` (`25949c6`) across `ubuntu-24.04` (88 Cargo tests +
+delegated Linux cgroup v2 probes), `macos-15` (81 tests),
+`windows-2025` (89 tests), and `windows-11-arm` (89 tests).
+
+## Phase 3a: production-quality execution CLI & integration foundation (verified on PR #12)
+
+- Installable `aer` CLI (`cargo install --path crates/cli --locked`)
+  and reusable `aer_cli` library backed exclusively by `aer-protocol`,
+  `aer-runtime`, and the native Windows/Unix backends.
+- Versioned per-user operator configuration (`schema_version = 1`),
+  `init`, `config path|show`, `approve`, `programs list|remove`,
+  upgraded `doctor` (text + JSON), `plan` (offline & configured
+  dry-run), and `run` (exact `--` arg forwarding, Ctrl+C cancellation,
+  timeout/output bounds, lossless raw stdout/stderr, documented exit
+  codes, and `--format json` structured receipts).
+- Added Linux delegated cgroup v2 pre-launch cancellation and live
+  timeout probes to `aer-cgroup-runtime-probe` (closing the remaining
+  Phase 2e kernel-probe gap).
+- Reproducible baseline overhead benchmark (`baseline_bench` example)
+  comparing direct native execution against `aer run` (text and JSON).
+- Verified across the four-platform CI matrix (`ubuntu-24.04`,
+  `macos-15`, `windows-2025`, `windows-11-arm`) on commit `2f30d65`.
+
+## Phase 3b: high-performance execution engine & AI-agent integrations (local candidate)
+
+- **Native & cold-path optimization**: Windows `DETACHED_PROCESS`
+  (eliminating per-child `conhost.exe` creation), event-driven
+  `WaitForSingleObject` supervision & cleanup waiting, 64 KiB pipe buffers,
+  zero-allocation Windows `authorize()` check, `Arc`-shared immutable
+  program tables with `try_clone_session()`, and `[profile.release]` thin
+  LTO (< 1 MiB release binary, > 55% total cold-path overhead reduction and
+  < 1 ms warm in-process overhead over raw `std::process::Command`).
+- **Warm execution sessions (`WarmSession`)**: Automatic config/executable
+  invalidation, operator-approved workspace `allowed_cwds` scoping,
+  bounded concurrency with backpressure, per-session quarantine isolation,
+  and fresh OS Job Object / cgroup v2 leaf per execution.
+- **Production stdio MCP server (`aer mcp`)**: Supports MCP `2025-11-25`,
+  `2025-06-18`, `2025-03-26`, and `2024-11-05` with 2 MiB frame bounds,
+  duplicate request-ID rejection, real-time `notifications/cancelled`, and
+  4 compact tools (`aer_capabilities`, `aer_execute`, `aer_execute_batch`,
+  `aer_diagnostics`).
+- **One-command AI-client integrations & dev onboarding**: Safe,
+  transactional `aer integrate` / `aer unintegrate` / `aer integrations
+  status|doctor` for Claude Code (MCP + optional conservative Bash
+  `PreToolUse` hook), OpenAI Codex (comment-preserving TOML), Cursor, and
+  OpenCode (`opencode.json` v2 `mcp.servers` schema), plus read-only
+  `aer discover` and explicit `aer profile apply --yes`.
+- **Gate**: Local Windows x64 verification (fmt, clippy, workspace tests,
+  Phase 3b integration suite, comparative benchmark suite, release install
+  & real client detection). Linux, macOS, and Windows ARM64 native execution
+  remain unverified until the four-platform CI gate passes.
 
 ## Phase 2: verified isolation and portability
 

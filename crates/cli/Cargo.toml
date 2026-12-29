@@ -6,13 +6,41 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
+default-run = "aer"
+
+[lib]
+name = "aer_cli"
+path = "src/lib.rs"
 
 [[bin]]
 name = "aer"
 path = "src/main.rs"
 
+[[bin]]
+name = "aer-cli-fixture"
+path = "tests/fixtures/child.rs"
+required-features = ["test-fixtures"]
+
+[features]
+test-fixtures = []
+
 [dependencies]
 aer-protocol = { path = "../protocol" }
+aer-runtime = { path = "../runtime" }
+ctrlc = "3.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+toml_edit = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+aer-backend-windows = { path = "../backend-windows" }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+aer-backend-unix = { path = "../backend-unix" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+aer-linux-resources = { path = "../linux-resources" }
 
 [lints]
 workspace = true

@@ -112,6 +112,33 @@ step. See docs/linux-resources.md.
   cgroup v2 probes require execution on those hosts / CI before marking
   Phase 2e verified.
 
+## Phase 3a candidate
+
+- `aer-cli` unit tests verify duration/size parsing, strict `--`
+  argument separation, RFC 4648 base64 encoding, and nonzero exit-code
+  mapping (including Windows DWORD `256` -> CLI `1` while JSON preserves
+  `256`).
+- `aer-cli` end-to-end tests execute real compiled binaries (`aer` +
+  `aer-cli-fixture`) covering help/version, `doctor` (text + JSON),
+  `init` (default-deny, `--trusted-local`, refusal to overwrite without
+  `--force`), `config path|show` (redacted env values), malformed TOML
+  refusal, `approve` / `programs list|remove`, `plan` (offline &
+  configured), `run` (exact Unicode/quoted/empty args, binary
+  stdout/stderr, env/cwd fidelity, host env non-leakage, output budget
+  truncation, real timeout exit `124`, live cancellation exit `130`,
+  descendant cleanup, unsupported isolation/network-deny refusal,
+  Windows resource limits, recoverable failures, and concurrent CLI
+  invocations).
+- Local installation is verified with `cargo install --path crates/cli --locked --root <temp>`
+  and executing the documented quick-start workflow end-to-end against
+  the installed release binary.
+- Reproducible overhead baseline (`cargo run --release --locked -p aer-cli --example baseline_bench`)
+  records paired interleaved measurements (warmup + 30 samples,
+  min/median/p95/max) with exact stdout/exit verification on every run.
+- Linux (`ubuntu-24.04` + 7 delegated cgroup v2 runtime probes),
+  `macos-15`, and `windows-11-arm` remain unverified until the exact
+  candidate passes the four-platform CI gate.
+
 ## Acceptance discipline
 
 - Reproduce failure, add a regression test, fix the root cause, then rerun relevant tests.

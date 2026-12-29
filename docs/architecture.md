@@ -143,3 +143,86 @@ sandbox.
    Unsupported or unreadable counters remain `None`/`Unavailable` and
    are never fabricated as zero. No serialization framework or wire
    protocol is introduced.
+
+## ADR-0016: Phase 3a public CLI, versioned operator configuration, and reusable integration boundary
+
+Expose `crates/cli` as both a reusable integration library (`aer_cli`)
+and the installable `aer` binary (`cargo install --path crates/cli --locked`),
+preserving `unsafe_code = "forbid"` in `aer-cli`.
+
+- **Single execution pipeline**: `aer_cli::engine` constructs the
+  platform's real native backend (`WindowsBackend` on Windows,
+  `UnixBackend` with optional `aer-linux-resources` on Linux/macOS) and
+  executes exclusively through `aer_runtime::Runtime`. No secondary
+  spawner or shell wrapper is introduced.
+- **Versioned per-user operator config (`schema_version = 1`)**: stored
+  in OS-native per-user locations (`%APPDATA%\aer\config.toml`,
+  `~/Library/Application Support/aer/config.toml`,
+  `$XDG_CONFIG_HOME/aer/config.toml` / `~/.config/aer/config.toml`),
+  overrideable only via `--config` or `AER_CONFIG`—never auto-discovered
+  from untrusted working directories or repositories. Parsed with
+  `serde` + `toml` (`deny_unknown_fields`) and written atomically via
+  same-directory temp file + rename.
+- **Strict separation of authority**: `aer init` defaults to
+  default-deny policy; `--trusted-local` is an explicit operator opt-in
+  with zero approved programs until `aer approve` is invoked.
+  `aer run` requires `--` before `<program> [args...]` to guarantee
+  literal argument forwarding and uses `ctrlc` wired to
+  `CancellationToken::cancel()`.
+- **Output fidelity and machine-readable contract**: text mode writes
+  raw workload stdout to stdout and stderr to stderr without
+  contaminating stdout; JSON mode (`--format json`, schema
+  `0.1-cli-draft`, not a frozen network wire protocol) uses `serde_json`
+  with lossless RFC 4648 base64 + optional UTF-8 fields and structured
+  `ResourceEvidence` / `CleanupEvidence` / `ErrorCategory` records.
+
+## ADR-0017: Phase 3b native latency optimization, warm sessions, MCP stdio server, and client integrations
+
+1. **Native Windows supervision optimization (`DETACHED_PROCESS` + event-driven wait)**:
+   Stage profiling isolated +12.4 ms of avoidable overhead inside
+   `aer-backend-windows::native`: `CREATE_NO_WINDOW` spawned a hidden
+   `conhost.exe` subsystem session per child (+10 ms), and `thread::sleep(2ms)`
+   in the supervision loop suffered Windows's 15.625 ms default timer tick.
+   Switching `CreateProcessW` from `CREATE_NO_WINDOW` to `DETACHED_PROCESS`
+   (still preventing console inheritance or visible windows while avoiding
+   `conhost.exe`), enlarging pipes to 64 KiB, replacing `thread::sleep` with
+   `WaitForSingleObject(child.process, wait_ms)` (and live member handles in
+   cleanup), eliminating duplicate UTF-16 command-line allocations via a
+   zero-allocation `command_line_fits` check in `authorize()`, and enabling
+   `[profile.release]` thin LTO reduced in-process execution overhead over raw
+   `std::process::Command` from +12.39 ms down to < 1.0 ms while preserving
+   every Job Object limit, UI restriction, handle allowlist, and cleanup check.
+2. **Warm execution architecture (`WarmSession`) and no speculative CLI IPC daemon**:
+   `WindowsBackend` and `UnixBackend` store their validated program tables
+   behind `Arc<BTreeMap<String, ApprovedProgram>>` and expose
+   `try_clone_session()` (failing closed if quarantined). `WarmSession` caches
+   the validated config snapshot + executable fingerprints, reloads
+   automatically when `config.toml` or an approved binary changes, enforces
+   bounded concurrency (`DEFAULT_MAX_CONCURRENCY = 8`, hard ceiling `32`) with
+   fail-fast backpressure, isolates quarantine state per session, and creates
+   a fresh OS Job Object or Linux cgroup v2 leaf for every execution.
+   Measurements proved that on Windows a one-shot CLI invocation spends
+   ~8.3 ms merely in OS `aer.exe` process startup while config load + backend
+   setup is only ~0.34 ms; therefore forwarding one-shot `aer run` over a
+   separate local IPC daemon would not beat direct cold execution. Long-lived
+   clients avoid process-startup overhead by connecting to `aer mcp`.
+3. **Production local stdio MCP server (`aer mcp`)**:
+   Implements newline-delimited JSON-RPC 2.0 over stdio supporting MCP
+   revisions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` with
+   decode-time 2 MiB frame bounds, exclusive stdout ownership, duplicate
+   in-flight request-ID rejection, real-time `notifications/cancelled` wired
+   to per-request `CancellationToken`s, and clean EOF shutdown. Exposes four
+   compact tools (`aer_capabilities`, `aer_execute`, `aer_execute_batch`,
+   `aer_diagnostics`) with lossless non-duplicated UTF-8/base64 output and
+   explicit sequential-by-default batching.
+4. **Safe transactional AI-client integrations and conservative routing**:
+   Supports Claude Code (`~/.claude.json` + optional `--with-hook`
+   `~/.claude/settings.json` PreToolUse Bash hook), OpenAI Codex
+   (comment-preserving `~/.codex/config.toml` via `toml_edit`), Cursor
+   (`~/.cursor/mcp.json`), and OpenCode (`~/.config/opencode/opencode.json`
+   v2 `mcp.servers` schema). All writes are atomic with `.aer-backup`
+   snapshots, idempotency, conflict detection, and user-edit protection on
+   `unintegrate`. Automatic Bash routing is opt-in on Claude Code only, never
+   executes inside the hook, never sets `permissionDecision: "allow"`, and
+   passes any shell metacharacter, pipe, redirection, expansion, glob, or
+   recursive `aer` command through untouched.
