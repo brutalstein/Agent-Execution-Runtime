@@ -95,9 +95,7 @@ impl FileActions {
     ) -> io::Result<()> {
         // The _np API is available on the tested macOS 15 deployment.
         // SAFETY: initialized actions and a live NUL-terminated cwd.
-        check(unsafe {
-            libc::posix_spawn_file_actions_addchdir_np(&mut self.0, cwd.as_ptr())
-        })?;
+        check(unsafe { libc::posix_spawn_file_actions_addchdir_np(&mut self.0, cwd.as_ptr()) })?;
         // SAFETY: initialized actions and static NUL-terminated path.
         check(unsafe {
             libc::posix_spawn_file_actions_addopen(
@@ -203,10 +201,7 @@ fn pointers(strings: &[CString]) -> Vec<*mut libc::c_char> {
         .collect()
 }
 
-pub(super) fn launch(
-    config: &UnixBackend,
-    request: &ValidatedRequest,
-) -> io::Result<NativeChild> {
+pub(super) fn launch(config: &UnixBackend, request: &ValidatedRequest) -> io::Result<NativeChild> {
     let cwd = CString::new(config.cwd().as_os_str().as_bytes()).map_err(io::Error::other)?;
     let mut args = vec![config.executable().clone()];
     for arg in request.args() {

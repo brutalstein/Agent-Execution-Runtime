@@ -1,4 +1,7 @@
-#![cfg(all(any(target_os = "linux", target_os = "macos"), feature = "test-fixtures"))]
+#![cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "test-fixtures"
+))]
 
 // Dedicated process: intentionally inheritable descriptors belong only
 // to this test. The negative probe never accesses real user data.
@@ -62,10 +65,7 @@ fn ambient_file_and_socket_descriptors_are_not_inherited() {
     // Positive control: the same fixture observes both descriptors when
     // started by a plain host Command without the AER boundary.
     let mut command = Command::new(&fixture);
-    command
-        .args(&args)
-        .env_clear()
-        .current_dir(&workspace.0);
+    command.args(&args).env_clear().current_dir(&workspace.0);
     // Force the ordinary fork/exec path for the positive control rather
     // than relying on a particular std posix_spawn optimization.
     // SAFETY: the child callback performs no operations.

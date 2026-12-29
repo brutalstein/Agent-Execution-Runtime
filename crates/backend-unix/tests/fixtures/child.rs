@@ -80,8 +80,7 @@ fn main() -> std::io::Result<()> {
         }
         Some("session") => {
             // SAFETY: read-only queries about this fixture's own process.
-            let (pid, sid, group) =
-                unsafe { (libc::getpid(), libc::getsid(0), libc::getpgrp()) };
+            let (pid, sid, group) = unsafe { (libc::getpid(), libc::getsid(0), libc::getpgrp()) };
             assert!(pid > 1);
             assert_eq!(sid, pid);
             assert_eq!(group, pid);

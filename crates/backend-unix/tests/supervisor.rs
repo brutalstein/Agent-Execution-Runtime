@@ -393,7 +393,10 @@ fn removed_working_directory_refuses_launch_and_keeps_runtime_usable() {
     let result = runtime
         .execute(request(&["argv", "not-started"], 10_000, 64), &token)
         .unwrap();
-    assert_eq!(result.outcome(), Outcome::NotStarted(NotStarted::SpawnFailed));
+    assert_eq!(
+        result.outcome(),
+        Outcome::NotStarted(NotStarted::SpawnFailed)
+    );
     assert!(matches!(result.output(), Output::Unavailable));
     fs::create_dir(&canonical).unwrap();
     let result = runtime
