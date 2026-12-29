@@ -4,6 +4,7 @@ members = [
     "crates/runtime",
     "crates/backend-windows",
     "crates/backend-unix",
+    "crates/linux-resources",
     "crates/cli",
 ]
 resolver = "3"

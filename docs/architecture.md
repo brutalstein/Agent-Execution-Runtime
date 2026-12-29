@@ -61,3 +61,13 @@ and direct-child waitpid ownership. Preserve the shared supervisor
 and Linux fork/exec path; do not enumerate parent descriptors or
 temporarily mutate parent cwd. No insecure fallback. Require the
 existing CI target macOS 15 and native descriptor/launch regressions.
+
+## ADR-0012: Resource management before runtime integration
+
+Use a separate Linux-only cgroup v2 primitive in an exclusively
+delegated subtree. Configure finite limits and read them back before
+issuing an attachment handle. Verify actual kernel behavior, not a
+mock cgroup filesystem. Keep the existing Unix supervisor unchanged
+until attachment/cleanup integration and its failure semantics have
+their own tests. Delegation is not a sandbox; a same-UID workload with
+cgroup write access is outside the future containment guarantee.

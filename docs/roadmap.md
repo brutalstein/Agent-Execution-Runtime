@@ -53,6 +53,15 @@ Gate: unchanged complete matrix, real file/socket negative tests on
 both Unix platforms, session identity and removed-cwd regressions.
 No generic IPC or filesystem sandbox claim.
 
+## Phase 2c: Linux cgroup v2 resource primitives (candidate)
+
+A separate crate configures and verifies finite CPU, memory and task
+limits in a fresh explicitly delegated group. Real kernel probes must
+pass as an ordinary user in a transient delegated service. No runtime
+capability claim yet. Next: integrate one-shot pre-exec attachment,
+owned group cleanup and receipts, then enforce workload inability to
+modify its own group or escape the resource boundary.
+
 ## Phase 2: verified isolation and portability
 
 Evaluate OS-native and existing sandbox backends. Verify required read/write/network restrictions and lifecycle behavior for each platform, including symlink/junction escape and network bypass tests. Gate: reject unsupported restrictions and pass negative tests; declare limitations and supported environments precisely.

@@ -59,6 +59,15 @@ but shares cleanup, cancellation and output accounting. Require the
 exact full CI matrix, including FD inventory and old Darwin regression
 tests. No Mac x64 or earlier macOS release claim without native tests.
 
+## Phase 2c candidate
+
+The normal workspace suite covers pure validation; the mandatory
+Linux-only delegated kernel step runs a separate bounded executable
+under the ordinary runner user. It must verify actual fork denial,
+OOM kill evidence, CPU throttling, populated/empty transition and
+owned group removal. No mock or skipped test substitutes for this
+step. See docs/linux-resources.md.
+
 ## Acceptance discipline
 
 - Reproduce failure, add a regression test, fix the root cause, then rerun relevant tests.

@@ -33,3 +33,13 @@ trusted executables and directories, and safe descriptor ownership.
 Neither boundary provides filesystem, network, Mach-port/IPC or
 credential isolation. Do not expose trusted-local execution to
 untrusted callers.
+
+## Linux resource groups
+
+The Phase 2c candidate manages fresh cgroup v2 leaves in an explicit
+trusted delegated subtree. It is not connected to the runtime yet.
+Kernel resource limits do not confine malicious same-UID workloads
+with access to cgroup control files. Do not expose the primitive as an
+agent-selected path or attachment operation. Never use the system root
+cgroup or attach an arbitrary PID. Treat incomplete cleanup as an
+operator-visible failure. See docs/linux-resources.md.

@@ -1,0 +1,24 @@
+[package]
+name = "aer-linux-resources"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.192"
+
+[features]
+kernel-probe = []
+
+[[bin]]
+name = "aer-cgroup-probe"
+path = "src/bin/kernel_probe.rs"
+required-features = ["kernel-probe"]
+test = false
+bench = false
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
