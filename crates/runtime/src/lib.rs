@@ -120,8 +120,9 @@ impl Outcome {
     pub fn state(self) -> ExecutionState {
         match self {
             Self::NotStarted(NotStarted::SpawnFailed) => ExecutionState::SpawnFailed,
-            Self::NotStarted(NotStarted::Cancelled)
-            | Self::Terminated(Termination::Cancelled) => ExecutionState::Cancelled,
+            Self::NotStarted(NotStarted::Cancelled) | Self::Terminated(Termination::Cancelled) => {
+                ExecutionState::Cancelled
+            }
             Self::NotStarted(NotStarted::DeadlineElapsed)
             | Self::Terminated(Termination::TimedOut) => ExecutionState::TimedOut,
             Self::Terminated(Termination::Exited(_)) => ExecutionState::Exited,
@@ -289,10 +290,14 @@ fn normalize(
             cleanup: Cleanup::Unconfirmed,
             output,
             ..
-        } => (Outcome::Indeterminate(Uncertainty::CleanupUnconfirmed), output),
-        BackendReport::Indeterminate { output } => {
-            (Outcome::Indeterminate(Uncertainty::BackendIndeterminate), output)
-        }
+        } => (
+            Outcome::Indeterminate(Uncertainty::CleanupUnconfirmed),
+            output,
+        ),
+        BackendReport::Indeterminate { output } => (
+            Outcome::Indeterminate(Uncertainty::BackendIndeterminate),
+            output,
+        ),
     };
 
     if matches!(&output, Output::Captured(captured) if captured.retained_bytes() > budget) {
@@ -443,7 +448,10 @@ mod tests {
         let cloned = token.clone();
         cloned.cancel();
         let receipt = runtime.execute(request(), &token).unwrap();
-        assert_eq!(receipt.outcome(), Outcome::NotStarted(NotStarted::Cancelled));
+        assert_eq!(
+            receipt.outcome(),
+            Outcome::NotStarted(NotStarted::Cancelled)
+        );
         assert_eq!(receipt.outcome().state(), ExecutionState::Cancelled);
         assert_eq!(runtime.backend.calls, 0);
         assert!(matches!(receipt.output(), Output::Unavailable));
@@ -538,7 +546,8 @@ mod tests {
             (NotStarted::Cancelled, false, false),
             (NotStarted::DeadlineElapsed, false, false),
         ] {
-            let (outcome, _) = normalize(BackendReport::NotStarted(reason), 8, cancelled, timed_out);
+            let (outcome, _) =
+                normalize(BackendReport::NotStarted(reason), 8, cancelled, timed_out);
             assert_eq!(
                 outcome,
                 Outcome::Indeterminate(Uncertainty::ContradictoryControlReport)
