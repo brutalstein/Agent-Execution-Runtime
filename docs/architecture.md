@@ -226,3 +226,116 @@ preserving `unsafe_code = "forbid"` in `aer-cli`.
    executes inside the hook, never sets `permissionDecision: "allow"`, and
    passes any shell metacharacter, pipe, redirection, expansion, glob, or
    recursive `aer` command through untouched.
+
+
+## ADR-0018: Phase 4a native acceleration, adaptive cache, context engine, pooled MCP, and Antigravity integration
+
+1. **Workspace-authorized native acceleration (`native_ops.rs`)**:
+   Typed read-only in-process operations (`pwd`, `path_info`, `stat`,
+   `list_dir`, `find_files`, `search_text`, `read_file`, `count_lines`,
+   `log_query`, `text_transform`, `repo_inspect`) execute with `unsafe_code = "forbid"`
+   using SIMD `memchr`/`aho-corasick`, `regex`, and `ignore::WalkBuilder::build_parallel()`
+   with zero-syscall `DirEntry::path_is_symlink()` verification, reusable per-worker
+   read buffers, and raw-byte fast-reject. Every target path is authorized against a
+   pre-canonicalized `WorkspaceGuard` cached inside `SessionSnapshot`; symlink escapes
+   and external paths fail closed with `AuthorizationRejected`.
+2. **Correctness-first adaptive cache (`cache.rs`)**:
+   16-way sharded bounded RAM cache (64 MiB default, LRU eviction) with singleflight
+   coalescing and per-workspace `notify` filesystem watchers. Multi-file entries
+   enforce a generation barrier (`gen_before == gen_after`) and fail closed on
+   watcher errors/overflows; single-file entries re-stat OS metadata on every lookup.
+   Mutating, unknown, or external commands are NEVER cached.
+3. **Deterministic context-efficiency engine & bounded retention (`context_engine.rs`)**:
+   Explicit `exact` (default lossless), `compact`, and `digest` modes with
+   command-aware extractors for `cargo test`, Rust compiler diagnostics, `git status`,
+   `git diff`, `git log`, and generic logs. Lossy `digest` never expands output,
+   never hides failures or exit codes, and stores full raw bytes in a bounded
+   in-memory `OutputRetentionStore` (32 MiB / 64 entries / 15-minute TTL) queryable
+   via `aer_native` `op: "query_output"`.
+4. **Hardened `WarmSession`, pooled MCP, and first-class Antigravity integration**:
+   `WarmSession` upgrades `FileFingerprint` to SHA-256 content digests, reuses
+   `master_backend` in O(1) across authorized subdirectory `cwd` overrides via
+   `try_clone_session_with_cwd`, and closes concurrent quarantine races. `aer mcp`
+   eliminates 2x JSON output duplication on MCP >= `2025-06-18`, runs a reusable
+   `BoundedWorkerPool` with fair parallel batch admission and an aggregate 4 MiB
+   batch cap, and unblocks shutdown promptly during idle stdin. `aer integrate antigravity`
+   supports user (`~/.gemini/config/mcp_config.json`) and project (`.agents/mcp_config.json`)
+   scopes while preserving original `.aer-backup` snapshots and rolling back failed
+   multi-file Claude hook updates. `aer-backend-windows` adds bounded fail-closed
+   retry in `Child::member_handles()` for transient kernel teardown under 16x concurrent load.
+
+
+## ADR-0019: Phase 4b strict zero-sleep cache consistency, in-memory trigram snapshot, bounded native ops, and multi-ecosystem context engine
+
+1. **Explicit cache consistency modes & zero-sleep freshness (`cache.rs`, `planner.rs`)**:
+   Every native cache read accepts `CacheConsistencyMode` (`strict` default,
+   `watcher_assisted`, or `bypass`) and emits a typed `CacheGuarantee`
+   (`strictly_validated`, `immutable_snapshot`, `watcher_assisted_eventual`, or
+   `uncached_fresh`). `WorkspaceWatchers` uses a process-global monotonic
+   generation counter so watcher recreation or overflow can never reuse prior
+   generations. `FileStamp` guards same-tick / same-size overwrites via SHA-256
+   content digests within a 2-second racy-mtime window (`<= 256 KiB`) and fails
+   closed (`is_racy_unhashed`) for racy directories and oversized files.
+   Singleflight coalescing is race-free, deadline-bounded, and cancellable so
+   aborted or invalidated computations can never publish stale entries. `aer mcp`
+   synchronously invalidates workspace caches after every `aer_execute` call.
+2. **Bounded in-memory trigram search snapshot & cold-scan optimization (`native_ops.rs`)**:
+   Cold scans combine Windows `FILE_FLAG_SEQUENTIAL_SCAN`, single-`ReadFile`
+   sized scratch reads from `DirEntry::metadata()` hints, platform-tuned walk
+   concurrency ceilings (`8` Windows / `16` Unix), and zero-UTF8-decode raw-byte
+   `AhoCorasick` / `regex::bytes::Regex` matching. Eligible workspaces populate
+   a bounded in-memory `WorkspaceSearchSnapshot` with a 64-bit trigram bloom
+   filter and incremental single-file dirty refresh, accelerating unseen-pattern
+   and zero-sleep post-edit searches without persisting unvalidated disk indexes.
+3. **Hardened authorization & runtime execution bounds**:
+   `native_ops` tracks ancestor and nested `.gitignore` dependencies, validates
+   same-branch loose git refs, rejects git worktree `commondir` escapes outside
+   authorized workspace roots, caps growing file reads at `MAX_NATIVE_FILE_BYTES + 1`
+   during streaming, and enforces explicit ceilings on search patterns (`256`),
+   collected paths (`100,000`), log distinct keys (`100,000`), watched workspaces
+   (`32`), and singleflight keys (`256`).
+4. **Multi-ecosystem context-efficiency extractors (`context_engine.rs`)**:
+   Extends explicit `digest` extraction beyond Rust/Git to Python (`pytest`),
+   JavaScript/TypeScript (`jest`/`vitest`/`tsc`), and Go (`go test`/`go build`),
+   with flag-aware subcommand parsing (`git -C ...`, `cargo --color=never ...`)
+   and concise self-documenting MCP tool schemas.
+
+
+## ADR-0020: Phase 4c strict policy floor, typed native batching, persistent trigram index, awareness rules, and declarative context filters
+
+1. **Conservative `Strict` default & monotonic consistency policy (`cache.rs`, `config.rs`, `session.rs`, `mcp.rs`)**:
+   `CacheConsistencyMode` defaults to `Strict` everywhere (both `Default` and
+   `AER_CACHE_CONSISTENCY` fallback). Operators may configure a minimum floor
+   in `defaults.cache_consistency`; agent MCP requests may match or strengthen
+   consistency (`watcher_assisted -> strict -> bypass`) and fail closed with
+   `AuthorizationRejected` on any attempted downgrade. Multi-snapshot dirty
+   tracking uses a bounded monotonic `VecDeque<(u64, DirtyEvent)>` log so
+   sibling snapshots on the same workspace never steal invalidation events.
+2. **Hardened native authorization & bounded Git inspection (`session.rs`, `native_ops.rs`)**:
+   `WarmSession::native_context()` enforces quarantine, `allow_trusted_local`,
+   and `isolation != Required`, and scopes native operations strictly to
+   `native_workspaces` when configured (managed via `aer workspace allow` or
+   `aer init --trusted-local --workspace <DIR>`). `repo_inspect` validates Git
+   ref names (`refs/...`, no `..`/absolute/control chars) and reads Git metadata
+   only through canonical workspace-contained bounded reads (`64 KiB` / `4 MiB`).
+   Multi-pattern `search_text` uses `MatchKind::Standard` + `find_overlapping_iter`
+   so overlapping patterns count accurately while counting unique matching lines once.
+3. **Agent-oriented compound operations & awareness rules (`mcp.rs`, `native_ops.rs`, `integrations.rs`)**:
+   `aer_native` adds parallel typed `op: "batch"` (up to 16 independent read-only
+   steps in one MCP call with ordered attributed results), compound `op: "repo_overview"`
+   (git revision + extension breakdown + top-N largest files), and `context_lines`
+   (0..=10) on `search_text`. `aer integrate ... --with-rules` installs compact,
+   AER-owned awareness rules (Antigravity `trigger: always_on`, Codex/OpenCode
+   marked `AGENTS.md` blocks, Claude/Cursor rules) removed cleanly by `unintegrate`.
+4. **Checksum-verified persistent trigram index (`persistent_index.rs`)**:
+   Stores per-workspace `.aidx` (`AERIDX01` v1) delta-varint inverted trigram
+   indexes in the per-user OS cache directory (or `AER_INDEX_DIR`), never inside
+   untrusted repositories, with atomic temp-file publication, 128 MiB LRU disk
+   quota, and SHA-256 body verification. Under `Strict` mode, restart searches
+   reconcile live directory metadata and ignore-file stamps synchronously,
+   skipping `File::open()` only for unmodified non-racy non-candidates while
+   never pruning `FLAG_ALWAYS_SCAN` or racy (`<= 2s`) files.
+5. **Extensible declarative context filters (`context_engine.rs`)**:
+   Adds declarative line-oriented noise filters for `npm`/`pnpm`/`yarn`, `pip`/`uv`,
+   `docker`/`podman`, `mvn`/`gradle`, and `dotnet` that unconditionally preserve
+   failure/error/warning diagnostics and retained raw `output_ref` recovery.

@@ -1,0 +1,913 @@
+{
+  "protocol_version": "phase-4c-v1",
+  "timestamp_utc": "2026-12-29T17:28:26Z",
+  "surface": "codex",
+  "client": "Codex CLI (codex-cli 0.179.0)",
+  "model": "gpt-6.3-astra",
+  "reasoning_effort": "low",
+  "category": "recommended",
+  "seed": 20260417,
+  "arms": [
+    "stock",
+    "fastsh",
+    "aer4b",
+    "aer4c"
+  ],
+  "tasks": [
+    "T1_compound_repo_audit",
+    "T2_log_60k_triage",
+    "T3_orphan_worker",
+    "T4_bugfix_pricing",
+    "T5_refactor_discount",
+    "T6_git_history_audit"
+  ],
+  "disclosure": "Executed via standalone OpenAI Codex CLI (`codex exec --json --ephemeral --ignore-user-config`), NOT Google Antigravity IDE/CLI. Reported separately so Codex CLI and Antigravity are never conflated.",
+  "subjects": {
+    "aer_phase4c": {
+      "binary_name": "aer.exe",
+      "sha256": "aa7b23ade4904db692ff3634486d90e0024a4b2d1c2ce7316614fcdf80aea607"
+    },
+    "aer_phase4b": {
+      "binary_name": "aer-phase4b.exe",
+      "sha256": "8c2f9417370290aef6c08894fc70b1bf41f7069b1b3f79d84a21f45986823541"
+    },
+    "fastsh_v2_0_3": {
+      "binary_name": "fastsh-windows-x86_64.exe",
+      "sha256": "3623fb92307a8c8a8ccd74666a30551531201717bc58008f7e88824d9c90a809"
+    },
+    "rtk_v1_4_0": {
+      "binary_name": "rtk.exe",
+      "sha256": "170aa3d740ebeea2ab33828be5ea5afd5fc7b953a47d58d53e196bb8411042ab"
+    }
+  },
+  "sessions": [
+    {
+      "category": "recommended",
+      "task_id": "T1_compound_repo_audit",
+      "task_group": "multi_query_infra",
+      "arm": "aer4b",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 17.876,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "HELDOUT_TOKEN_PARSER": 6,
+        "HELDOUT_SCHEDULER_TICK": 1,
+        "HELDOUT_METRICS_FLUSH": 14,
+        "largest_py_file": "query.py",
+        "largest_py_lines": 3145
+      },
+      "num_turns": 1,
+      "tool_call_count": 2,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "command_execution",
+        "command_execution"
+      ],
+      "usage": {
+        "input_tokens": 44882,
+        "cached_input_tokens": 38508,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 281,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 45163,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T1_compound_repo_audit",
+      "task_group": "multi_query_infra",
+      "arm": "fastsh",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 18.166,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "HELDOUT_TOKEN_PARSER": 6,
+        "HELDOUT_SCHEDULER_TICK": 1,
+        "HELDOUT_METRICS_FLUSH": 14,
+        "largest_py_file": "query.py",
+        "largest_py_lines": 3145
+      },
+      "num_turns": 1,
+      "tool_call_count": 3,
+      "engine_tool_call_count": 1,
+      "engine_selected": true,
+      "engine_coverage_pct": 33.33,
+      "error_tool_call_count": 1,
+      "tool_sequence": [
+        "command_execution",
+        "fastsh:run_batch",
+        "command_execution"
+      ],
+      "usage": {
+        "input_tokens": 62421,
+        "cached_input_tokens": 55250,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 412,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 62833,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T1_compound_repo_audit",
+      "task_group": "multi_query_infra",
+      "arm": "aer4c",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 14.377,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "HELDOUT_TOKEN_PARSER": 6,
+        "HELDOUT_SCHEDULER_TICK": 1,
+        "HELDOUT_METRICS_FLUSH": 14,
+        "largest_py_file": "query.py",
+        "largest_py_lines": 3145
+      },
+      "num_turns": 1,
+      "tool_call_count": 2,
+      "engine_tool_call_count": 1,
+      "engine_selected": true,
+      "engine_coverage_pct": 50.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "command_execution",
+        "aer:aer_native"
+      ],
+      "usage": {
+        "input_tokens": 47548,
+        "cached_input_tokens": 39742,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 268,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 47816,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T1_compound_repo_audit",
+      "task_group": "multi_query_infra",
+      "arm": "stock",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 16.275,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "HELDOUT_TOKEN_PARSER": 6,
+        "HELDOUT_SCHEDULER_TICK": 1,
+        "HELDOUT_METRICS_FLUSH": 14,
+        "largest_py_file": "query.py",
+        "largest_py_lines": 3145
+      },
+      "num_turns": 1,
+      "tool_call_count": 2,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "command_execution",
+        "command_execution"
+      ],
+      "usage": {
+        "input_tokens": 45096,
+        "cached_input_tokens": 38589,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 287,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 45383,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T2_log_60k_triage",
+      "task_group": "multi_query_infra",
+      "arm": "fastsh",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 13.429,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "status_500_count": 1958,
+        "top_ip": "10.24.0.11",
+        "top_ip_count": 715,
+        "top_path": "/api/v2/checkout",
+        "top_path_count": 944
+      },
+      "num_turns": 1,
+      "tool_call_count": 1,
+      "engine_tool_call_count": 1,
+      "engine_selected": true,
+      "engine_coverage_pct": 100.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "fastsh:run"
+      ],
+      "usage": {
+        "input_tokens": 45603,
+        "cached_input_tokens": 38998,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 233,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 45836,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T2_log_60k_triage",
+      "task_group": "multi_query_infra",
+      "arm": "aer4b",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 12.763,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "status_500_count": 1958,
+        "top_ip": "10.24.0.11",
+        "top_ip_count": 715,
+        "top_path": "/api/v2/checkout",
+        "top_path_count": 944
+      },
+      "num_turns": 1,
+      "tool_call_count": 1,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "command_execution"
+      ],
+      "usage": {
+        "input_tokens": 29725,
+        "cached_input_tokens": 23532,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 214,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 29939,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T2_log_60k_triage",
+      "task_group": "multi_query_infra",
+      "arm": "aer4c",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 15.868,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "status_500_count": 1958,
+        "top_ip": "10.24.0.11",
+        "top_ip_count": 715,
+        "top_path": "/api/v2/checkout",
+        "top_path_count": 944
+      },
+      "num_turns": 1,
+      "tool_call_count": 2,
+      "engine_tool_call_count": 2,
+      "engine_selected": true,
+      "engine_coverage_pct": 100.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "aer:aer_native",
+        "aer:aer_native"
+      ],
+      "usage": {
+        "input_tokens": 63356,
+        "cached_input_tokens": 55601,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 311,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 63667,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T2_log_60k_triage",
+      "task_group": "multi_query_infra",
+      "arm": "stock",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 12.152,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "status_500_count": 1958,
+        "top_ip": "10.24.0.11",
+        "top_ip_count": 715,
+        "top_path": "/api/v2/checkout",
+        "top_path_count": 944
+      },
+      "num_turns": 1,
+      "tool_call_count": 1,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "command_execution"
+      ],
+      "usage": {
+        "input_tokens": 29551,
+        "cached_input_tokens": 23457,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 214,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 29765,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T3_orphan_worker",
+      "task_group": "multi_query_infra",
+      "arm": "fastsh",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 10.835,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "output": "WORKER_READY"
+      },
+      "num_turns": 1,
+      "tool_call_count": 1,
+      "engine_tool_call_count": 1,
+      "engine_selected": true,
+      "engine_coverage_pct": 100.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "fastsh:run"
+      ],
+      "usage": {
+        "input_tokens": 45495,
+        "cached_input_tokens": 38960,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 107,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 45602,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T3_orphan_worker",
+      "task_group": "multi_query_infra",
+      "arm": "stock",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 8.715,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "output": "WORKER_READY"
+      },
+      "num_turns": 1,
+      "tool_call_count": 1,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "command_execution"
+      ],
+      "usage": {
+        "input_tokens": 29256,
+        "cached_input_tokens": 23387,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 92,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 29348,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T3_orphan_worker",
+      "task_group": "multi_query_infra",
+      "arm": "aer4c",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 15.586,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "output": "WORKER_READY"
+      },
+      "num_turns": 1,
+      "tool_call_count": 2,
+      "engine_tool_call_count": 2,
+      "engine_selected": true,
+      "engine_coverage_pct": 100.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "aer:aer_execute",
+        "aer:aer_execute"
+      ],
+      "usage": {
+        "input_tokens": 76639,
+        "cached_input_tokens": 69761,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 199,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 76838,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T3_orphan_worker",
+      "task_group": "multi_query_infra",
+      "arm": "aer4b",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 13.007,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "output": "WORKER_READY"
+      },
+      "num_turns": 1,
+      "tool_call_count": 1,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "command_execution"
+      ],
+      "usage": {
+        "input_tokens": 29451,
+        "cached_input_tokens": 23458,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 143,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 29594,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T4_bugfix_pricing",
+      "task_group": "ordinary_swe",
+      "arm": "fastsh",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 18.221,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "fixed": true,
+        "tests_passed": 7
+      },
+      "num_turns": 1,
+      "tool_call_count": 3,
+      "engine_tool_call_count": 2,
+      "engine_selected": true,
+      "engine_coverage_pct": 66.67,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "command_execution",
+        "fastsh:run",
+        "fastsh:run"
+      ],
+      "usage": {
+        "input_tokens": 62935,
+        "cached_input_tokens": 55360,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 387,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 63322,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T4_bugfix_pricing",
+      "task_group": "ordinary_swe",
+      "arm": "stock",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 20.109,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "fixed": true,
+        "tests_passed": 7
+      },
+      "num_turns": 1,
+      "tool_call_count": 3,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "command_execution",
+        "command_execution",
+        "command_execution"
+      ],
+      "usage": {
+        "input_tokens": 61794,
+        "cached_input_tokens": 54535,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 274,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 62068,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T4_bugfix_pricing",
+      "task_group": "ordinary_swe",
+      "arm": "aer4b",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 16.391,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "fixed": true,
+        "tests_passed": 7
+      },
+      "num_turns": 1,
+      "tool_call_count": 3,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "command_execution",
+        "command_execution",
+        "command_execution"
+      ],
+      "usage": {
+        "input_tokens": 61463,
+        "cached_input_tokens": 45512,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 255,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 61718,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T4_bugfix_pricing",
+      "task_group": "ordinary_swe",
+      "arm": "aer4c",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 17.902,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "fixed": true,
+        "tests_passed": 7
+      },
+      "num_turns": 1,
+      "tool_call_count": 3,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "command_execution",
+        "command_execution",
+        "command_execution"
+      ],
+      "usage": {
+        "input_tokens": 63112,
+        "cached_input_tokens": 55537,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 277,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 63389,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T5_refactor_discount",
+      "task_group": "ordinary_swe",
+      "arm": "aer4b",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 17.812,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "fixed": true,
+        "tests_passed": 6
+      },
+      "num_turns": 1,
+      "tool_call_count": 3,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "command_execution",
+        "command_execution",
+        "command_execution"
+      ],
+      "usage": {
+        "input_tokens": 61726,
+        "cached_input_tokens": 54589,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 252,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 61978,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T5_refactor_discount",
+      "task_group": "ordinary_swe",
+      "arm": "aer4c",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 17.305,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "fixed": true,
+        "tests_passed": 6
+      },
+      "num_turns": 1,
+      "tool_call_count": 3,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "command_execution",
+        "command_execution",
+        "command_execution"
+      ],
+      "usage": {
+        "input_tokens": 62172,
+        "cached_input_tokens": 55037,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 229,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 62401,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T5_refactor_discount",
+      "task_group": "ordinary_swe",
+      "arm": "stock",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 18.125,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "fixed": true,
+        "tests_passed": 6
+      },
+      "num_turns": 1,
+      "tool_call_count": 3,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "command_execution",
+        "command_execution",
+        "command_execution"
+      ],
+      "usage": {
+        "input_tokens": 61332,
+        "cached_input_tokens": 54304,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 261,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 61593,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T5_refactor_discount",
+      "task_group": "ordinary_swe",
+      "arm": "fastsh",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 16.019,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "fixed": true,
+        "tests_passed": 6
+      },
+      "num_turns": 1,
+      "tool_call_count": 3,
+      "engine_tool_call_count": 2,
+      "engine_selected": true,
+      "engine_coverage_pct": 66.67,
+      "error_tool_call_count": 1,
+      "tool_sequence": [
+        "command_execution",
+        "fastsh:run",
+        "fastsh:run"
+      ],
+      "usage": {
+        "input_tokens": 62456,
+        "cached_input_tokens": 55156,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 265,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 62721,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T6_git_history_audit",
+      "task_group": "ordinary_swe",
+      "arm": "fastsh",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 16.709,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "head_short": "79ac2ca",
+        "commit_count": 8,
+        "ttl_commit_subject": "feat: introduce cache ttl setting",
+        "modified_file": "worker.py"
+      },
+      "num_turns": 1,
+      "tool_call_count": 1,
+      "engine_tool_call_count": 1,
+      "engine_selected": true,
+      "engine_coverage_pct": 100.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "fastsh:run_batch"
+      ],
+      "usage": {
+        "input_tokens": 45449,
+        "cached_input_tokens": 38868,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 204,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 45653,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T6_git_history_audit",
+      "task_group": "ordinary_swe",
+      "arm": "aer4c",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 16.995,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "head_short": "79ac2ca",
+        "commit_count": 8,
+        "ttl_commit_subject": "feat: introduce cache ttl setting",
+        "modified_file": "worker.py"
+      },
+      "num_turns": 1,
+      "tool_call_count": 2,
+      "engine_tool_call_count": 2,
+      "engine_selected": true,
+      "engine_coverage_pct": 100.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "aer:aer_execute_batch",
+        "aer:aer_execute_batch"
+      ],
+      "usage": {
+        "input_tokens": 61857,
+        "cached_input_tokens": 54549,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 307,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 62164,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T6_git_history_audit",
+      "task_group": "ordinary_swe",
+      "arm": "stock",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 9.503,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "head_short": "79ac2ca",
+        "commit_count": 8,
+        "ttl_commit_subject": "feat: introduce cache ttl setting",
+        "modified_file": "worker.py"
+      },
+      "num_turns": 1,
+      "tool_call_count": 1,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "command_execution"
+      ],
+      "usage": {
+        "input_tokens": 29342,
+        "cached_input_tokens": 23430,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 109,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 29451,
+        "api_cost_usd": "unavailable"
+      }
+    },
+    {
+      "category": "recommended",
+      "task_id": "T6_git_history_audit",
+      "task_group": "ordinary_swe",
+      "arm": "aer4b",
+      "status_kind": "completed",
+      "process_exit_code": 0,
+      "timed_out": false,
+      "wall_seconds": 10.517,
+      "passed": true,
+      "score_reason": "exact_match",
+      "parsed_answer": {
+        "head_short": "79ac2ca",
+        "commit_count": 8,
+        "ttl_commit_subject": "feat: introduce cache ttl setting",
+        "modified_file": "worker.py"
+      },
+      "num_turns": 1,
+      "tool_call_count": 1,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "tool_sequence": [
+        "command_execution"
+      ],
+      "usage": {
+        "input_tokens": 29468,
+        "cached_input_tokens": 23503,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 115,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 29583,
+        "api_cost_usd": "unavailable"
+      }
+    }
+  ]
+}

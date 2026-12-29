@@ -1,0 +1,131 @@
+{
+  "benchmark": "rtk_reproduction",
+  "rtk_version": "rtk 0.43.0",
+  "token_estimation_method": "estimated_bytes_div_4 (explicit estimate, not provider API token count)",
+  "workloads": {
+    "git_log_20": {
+      "raw_output_bytes": 5428,
+      "direct_git": {
+        "latency": {
+          "n": 20,
+          "min_ms": 37.113,
+          "median_ms": 42.566,
+          "p95_ms": 53.345,
+          "p99_ms": 53.345,
+          "max_ms": 53.345,
+          "mean_ms": 43.394
+        },
+        "output_bytes": 5428,
+        "est_tokens": 1357
+      },
+      "rtk_0_43": {
+        "latency": {
+          "n": 20,
+          "min_ms": 93.747,
+          "median_ms": 105.514,
+          "p95_ms": 116.115,
+          "p99_ms": 116.115,
+          "max_ms": 116.115,
+          "mean_ms": 105.056
+        },
+        "output_bytes": 2635,
+        "est_tokens": 659,
+        "reduction_pct": 51.46
+      },
+      "aer3b_mcp_exact": {
+        "latency": {
+          "n": 20,
+          "min_ms": 46.549,
+          "median_ms": 48.734,
+          "p95_ms": 51.957,
+          "p99_ms": 51.957,
+          "max_ms": 51.957,
+          "mean_ms": 49.058
+        },
+        "mcp_wire_bytes": 12739
+      },
+      "aer4a_mcp_exact": {
+        "latency": {
+          "n": 20,
+          "min_ms": 46.659,
+          "median_ms": 49.018,
+          "p95_ms": 62.355,
+          "p99_ms": 62.355,
+          "max_ms": 62.355,
+          "mean_ms": 50.432
+        },
+        "mcp_wire_bytes": 6402,
+        "wire_savings_vs_aer3b_pct": 49.74
+      },
+      "aer4a_mcp_digest": {
+        "latency": {
+          "n": 20,
+          "min_ms": 41.866,
+          "median_ms": 49.486,
+          "p95_ms": 56.655,
+          "p99_ms": 56.655,
+          "max_ms": 56.655,
+          "mean_ms": 49.63
+        },
+        "output_bytes": 2025,
+        "mcp_wire_bytes": 2930,
+        "est_tokens": 507,
+        "output_reduction_pct": 62.69,
+        "wire_savings_vs_aer3b_pct": 77.0
+      }
+    },
+    "git_status": {
+      "raw_output_bytes": 995,
+      "direct_git": {
+        "latency": {
+          "n": 20,
+          "min_ms": 33.516,
+          "median_ms": 42.299,
+          "p95_ms": 48.87,
+          "p99_ms": 48.87,
+          "max_ms": 48.87,
+          "mean_ms": 42.744
+        },
+        "output_bytes": 995
+      },
+      "rtk_0_43": {
+        "latency": {
+          "n": 20,
+          "min_ms": 144.757,
+          "median_ms": 158.914,
+          "p95_ms": 165.132,
+          "p99_ms": 165.132,
+          "max_ms": 165.132,
+          "mean_ms": 157.716
+        },
+        "output_bytes": 565,
+        "reduction_pct": 43.22
+      },
+      "aer4a_mcp_digest": {
+        "latency": {
+          "n": 20,
+          "min_ms": 51.511,
+          "median_ms": 53.118,
+          "p95_ms": 58.646,
+          "p99_ms": 58.646,
+          "max_ms": 58.646,
+          "mean_ms": 54.177
+        },
+        "output_bytes": 458,
+        "reduction_pct": 53.97
+      }
+    },
+    "failing_120_test_suite_diagnostic_fidelity": {
+      "raw_output_bytes": 5288,
+      "aer3b_mcp_wire_bytes": 13187,
+      "aer4a_exact_mcp_wire_bytes": 6556,
+      "aer4a_digest_output_bytes": 912,
+      "aer4a_digest_mcp_wire_bytes": 1984,
+      "output_reduction_pct": 82.75,
+      "wire_reduction_vs_aer3b_pct": 84.95,
+      "required_evidence_recalled": "5/5",
+      "retained_raw_query_recovered": true,
+      "retained_query_latency_ms": 0.173
+    }
+  }
+}

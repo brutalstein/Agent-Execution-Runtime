@@ -1,0 +1,69 @@
+{
+  "protocol_version": "phase-4c-v1",
+  "frozen_before_final_evaluation": true,
+  "frozen_baselines": {
+    "aer_phase4b": {
+      "commit_sha": "5c58ced5e4ca382db4adc301f1ad5db4aa3e3f7aeed36103b3c9f4758c2042a1",
+      "binary_sha256": "8C2F9417370290AEF6C08894FC70B1BF41F7069B1B3F79D84A21F45986823541"
+    },
+    "aer_phase4a": {
+      "commit_sha": "3742171131862ce524e5a45fc8edc2104e4113aede76016329a0e345d6ec3f6c",
+      "binary_sha256": "F915FDB54E252506F6125FCC8F397EB98B2ABBA631BE352D87EAC1D293A25D4D"
+    },
+    "aer_phase3b": {
+      "commit_sha": "e756115891ff6c9070fcf7a27ca934b17d95d337371c4c5be0cbcf5152c34364",
+      "binary_sha256": "8F01E72D1675A448"
+    }
+  },
+  "competitor_source_pins": {
+    "fastsh": {
+      "repo": "https://github.com/QwinkleTee/fastsh",
+      "release": "v2.0.3",
+      "commit_sha": "ba28789c3605d7087f6aaf9346797e0a97bb319f"
+    },
+    "rtk": {
+      "repo": "https://github.com/rtk-ai/rtk",
+      "release": "v1.4.0",
+      "commit_sha": "53db0fe8254ac6589b4c7f8ff8e4d00b880a3a56"
+    },
+    "sill": {
+      "repo": "https://github.com/lemonadesaltbagel/sill",
+      "release": "v0.6.4",
+      "commit_sha": "1a55a15d83027b9bd5dd9aafacf22f9c07696f0e"
+    },
+    "sill_bash_tests": {
+      "repo": "https://github.com/lemonadesaltbagel/sill-bash-tests",
+      "commit_sha": "b2f26533f3bf3b22d711eccb0ef51df48c7c4458"
+    },
+    "ripgrep": { "release": "16.0.0" },
+    "fd": { "release": "10.5.2" }
+  },
+  "fairness_rules": {
+    "isolate_competitor_cache_dirs": true,
+    "never_delete_user_fastsh_cache": true,
+    "strict_is_default_consistency_mode": true,
+    "randomize_cold_arm_order": true,
+    "validate_complete_normalized_outputs": true,
+    "test_overlapping_patterns": true,
+    "separate_integration_categories": [
+      "category_a_registration_only",
+      "category_b_recommended_integration",
+      "category_c_symmetric_guided"
+    ],
+    "model_hierarchy": [
+      "primary_codex_cli_authenticated",
+      "supplementary_antigravity_cli_claude_sonnet"
+    ],
+    "never_conflate_codex_cli_with_antigravity": true,
+    "balanced_paired_task_blocks_resumable_ledger": true
+  },
+  "classification_taxonomy": [
+    "exact_semantic_equivalence",
+    "equivalent_task_outcome",
+    "product_specific",
+    "non_equivalent_informational",
+    "unsupported"
+  ],
+  "superiority_margin_pct": 10.0,
+  "task_quality_noninferiority_margin_pct": 0.0
+}

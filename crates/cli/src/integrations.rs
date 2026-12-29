@@ -1,4 +1,5 @@
 //! Safe, format-aware, transactional integration management for:
+//! - Google Antigravity (`~/.gemini/config/mcp_config.json` / `.agents/mcp_config.json`)
 //! - Claude Code (`~/.claude.json` MCP + optional `~/.claude/settings.json` PreToolUse hook)
 //! - OpenAI Codex (`~/.codex/config.toml` comment-preserving TOML via `toml_edit`)
 //! - Cursor (`~/.cursor/mcp.json` MCP)
@@ -6,8 +7,10 @@
 //!
 //! Safety guarantees:
 //! - Never modifies any file in `--dry-run` mode.
-//! - Creates a sibling `.aer-backup` before modifying any existing user file.
-//! - Atomic write via same-directory temporary file + rename.
+//! - Preserves the original pre-AER sibling `.aer-backup` (never clobbering it
+//!   on subsequent operations) and refuses symlink backup targets.
+//! - Atomic write via same-directory temporary file + rename, with automatic
+//!   rollback if multi-file integration (`claude --with-hook`) fails midway.
 //! - Idempotent installation and conflict detection (refuses to overwrite
 //!   conflicting entries without `--force`).
 //! - `unintegrate` removes ONLY AER-owned entries and refuses to delete
@@ -20,6 +23,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::Serialize;
@@ -27,12 +31,13 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     error::{CliError, ErrorCategory},
-    routing::shell_quote_posix,
+    routing::{normalize_path_for_posix_shell, shell_quote_posix},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientKind {
+    Antigravity,
     Claude,
     Codex,
     Cursor,
@@ -40,10 +45,17 @@ pub enum ClientKind {
 }
 
 impl ClientKind {
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Cursor, Self::OpenCode];
+    pub const ALL: [Self; 5] = [
+        Self::Antigravity,
+        Self::Claude,
+        Self::Codex,
+        Self::Cursor,
+        Self::OpenCode,
+    ];
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.to_ascii_lowercase().as_str() {
+            "antigravity" | "agy" | "google-antigravity" => Some(Self::Antigravity),
             "claude" | "claude-code" => Some(Self::Claude),
             "codex" | "openai-codex" => Some(Self::Codex),
             "cursor" => Some(Self::Cursor),
@@ -54,6 +66,7 @@ impl ClientKind {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Antigravity => "antigravity",
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Cursor => "cursor",
@@ -63,6 +76,7 @@ impl ClientKind {
 
     pub fn display_name(self) -> &'static str {
         match self {
+            Self::Antigravity => "Google Antigravity",
             Self::Claude => "Claude Code",
             Self::Codex => "OpenAI Codex",
             Self::Cursor => "Cursor",
@@ -73,6 +87,9 @@ impl ClientKind {
     /// Honest disclosure of supported integration level for each client.
     pub fn supported_mode_summary(self) -> &'static str {
         match self {
+            Self::Antigravity => {
+                "mcp_only (MCP stdio in ~/.gemini/config/mcp_config.json or .agents/mcp_config.json; Antigravity does not expose a transparent shell-rewriting hook API)"
+            }
             Self::Claude => {
                 "mcp_and_optional_pretool_hook (MCP default; `--with-hook` adds conservative Bash PreToolUse routing)"
             }
@@ -90,6 +107,7 @@ impl ClientKind {
 
     fn cli_binary_names(self) -> &'static [&'static str] {
         match self {
+            Self::Antigravity => &["agy", "antigravity"],
             Self::Claude => &["claude"],
             Self::Codex => &["codex"],
             Self::Cursor => &["cursor"],
@@ -111,6 +129,7 @@ pub struct IntegrationOptions {
     pub dry_run: bool,
     pub force: bool,
     pub with_hook: bool,
+    pub with_rules: bool,
     pub home_override: Option<PathBuf>,
     pub project_dir: Option<PathBuf>,
     pub aer_exe_override: Option<PathBuf>,
@@ -124,6 +143,7 @@ impl Default for IntegrationOptions {
             dry_run: false,
             force: false,
             with_hook: false,
+            with_rules: false,
             home_override: None,
             project_dir: None,
             aer_exe_override: None,
@@ -152,6 +172,7 @@ pub struct IntegrationActionResult {
     pub mode: &'static str,
     pub config_path: String,
     pub hook_path: Option<String>,
+    pub rules_path: Option<String>,
     pub backup_path: Option<String>,
     pub detail: String,
 }
@@ -237,6 +258,12 @@ pub fn client_mcp_config_path(
     project: &Path,
 ) -> PathBuf {
     match (client, scope) {
+        (ClientKind::Antigravity, IntegrationScope::User) => {
+            home.join(".gemini").join("config").join("mcp_config.json")
+        }
+        (ClientKind::Antigravity, IntegrationScope::Project) => {
+            project.join(".agents").join("mcp_config.json")
+        }
         (ClientKind::Claude, IntegrationScope::User) => home.join(".claude.json"),
         (ClientKind::Claude, IntegrationScope::Project) => project.join(".mcp.json"),
         (ClientKind::Codex, IntegrationScope::User) => home.join(".codex").join("config.toml"),
@@ -291,7 +318,31 @@ pub fn integrate_client(
     let mcp_args = mcp_args_for_client(opts.aer_config_override.as_deref());
     let config_path = client_mcp_config_path(client, opts.scope, &home, &project);
 
+    // Pre-validate Claude hook file before mutating ~/.claude.json so multi-file
+    // `--with-hook` installation is atomic and rolls back cleanly on failure.
+    let pre_existing_mcp_bytes = if client == ClientKind::Claude && opts.with_hook && !opts.dry_run
+    {
+        let settings_path = claude_settings_path(opts.scope, &home, &project);
+        let hook_cmd = build_claude_hook_command(&aer_exe, opts.aer_config_override.as_deref());
+        let dry_opts = IntegrationOptions {
+            dry_run: true,
+            ..opts.clone()
+        };
+        let _ = upsert_claude_pretool_hook(&settings_path, &hook_cmd, &dry_opts)?;
+        fs::read(&config_path).ok()
+    } else {
+        None
+    };
+    let mcp_existed_before = config_path.is_file();
+
     let (status, backup_path) = match client {
+        ClientKind::Antigravity => {
+            let entry = json!({
+                "command": aer_exe_str,
+                "args": mcp_args,
+            });
+            upsert_json_mcp_server(&config_path, &["mcpServers", "aer"], entry, opts)?
+        }
         ClientKind::Claude => {
             let entry = json!({
                 "type": "stdio",
@@ -345,7 +396,21 @@ pub fn integrate_client(
         if client == ClientKind::Claude {
             let settings_path = claude_settings_path(opts.scope, &home, &project);
             let hook_cmd = build_claude_hook_command(&aer_exe, opts.aer_config_override.as_deref());
-            let (hook_status, _) = upsert_claude_pretool_hook(&settings_path, &hook_cmd, opts)?;
+            let hook_res = upsert_claude_pretool_hook(&settings_path, &hook_cmd, opts);
+            let (hook_status, _) = match hook_res {
+                Ok(res) => res,
+                Err(err) => {
+                    // Roll back MCP config if we just modified/created it.
+                    if status == ActionStatus::Installed {
+                        if let Some(prev) = pre_existing_mcp_bytes {
+                            let _ = fs::write(&config_path, prev);
+                        } else if !mcp_existed_before {
+                            let _ = fs::remove_file(&config_path);
+                        }
+                    }
+                    return Err(err);
+                }
+            };
             hook_path_out = Some(settings_path.display().to_string());
             mode = "mcp+pretool_hook";
             detail.push_str(&format!(
@@ -360,6 +425,22 @@ pub fn integrate_client(
         }
     }
 
+    let mut rules_path_out = None;
+    if opts.with_rules {
+        let (rpath, rstatus) = upsert_aer_awareness_rules(client, &home, &project, opts)?;
+        rules_path_out = Some(rpath.display().to_string());
+        mode = if mode == "mcp+pretool_hook" {
+            "mcp+pretool_hook+rules"
+        } else {
+            "mcp+rules"
+        };
+        detail.push_str(&format!(
+            "; awareness rules {:?} in {}",
+            rstatus,
+            rpath.display()
+        ));
+    }
+
     Ok(IntegrationActionResult {
         client,
         scope: opts.scope,
@@ -367,6 +448,7 @@ pub fn integrate_client(
         mode,
         config_path: config_path.display().to_string(),
         hook_path: hook_path_out,
+        rules_path: rules_path_out,
         backup_path: backup_path.map(|p| p.display().to_string()),
         detail,
     })
@@ -383,7 +465,7 @@ pub fn unintegrate_client(
     let config_path = client_mcp_config_path(client, opts.scope, &home, &project);
 
     let (mut status, backup_path) = match client {
-        ClientKind::Claude | ClientKind::Cursor => {
+        ClientKind::Antigravity | ClientKind::Claude | ClientKind::Cursor => {
             remove_json_mcp_server(&config_path, &["mcpServers", "aer"], opts)?
         }
         ClientKind::OpenCode => {
@@ -428,17 +510,34 @@ pub fn unintegrate_client(
         }
     }
 
+    let mut rules_path_out = None;
+    if let Some((rpath, rstatus)) = remove_aer_awareness_rules(client, &home, &project, opts)?
+        && matches!(rstatus, ActionStatus::Removed | ActionStatus::WouldRemove)
+    {
+        rules_path_out = Some(rpath.display().to_string());
+        if status == ActionStatus::NotInstalled {
+            status = rstatus;
+        }
+        detail.push_str(&format!(
+            "; awareness rules {:?} in {}",
+            rstatus,
+            rpath.display()
+        ));
+    }
+
     Ok(IntegrationActionResult {
         client,
         scope: opts.scope,
         status,
-        mode: if hook_path_out.is_some() {
-            "mcp+pretool_hook"
-        } else {
-            "mcp"
+        mode: match (hook_path_out.is_some(), rules_path_out.is_some()) {
+            (true, true) => "mcp+pretool_hook+rules",
+            (true, false) => "mcp+pretool_hook",
+            (false, true) => "mcp+rules",
+            (false, false) => "mcp",
         },
         config_path: config_path.display().to_string(),
         hook_path: hook_path_out,
+        rules_path: rules_path_out,
         backup_path: backup_path.map(|p| p.display().to_string()),
         detail,
     })
@@ -456,7 +555,7 @@ pub fn inspect_integrations(
     let mut reports = Vec::with_capacity(ClientKind::ALL.len());
 
     for client in ClientKind::ALL {
-        let bin_path = find_binary_in_path(client.cli_binary_names());
+        let bin_path = find_client_binary(client, &home);
         let detected_version = if probe_versions {
             bin_path.as_deref().and_then(probe_binary_version)
         } else {
@@ -525,14 +624,10 @@ pub fn inspect_integrations(
 }
 
 fn build_claude_hook_command(aer_exe: &Path, config_override: Option<&Path>) -> String {
-    let mut parts = vec![shell_quote_posix(
-        &strip_windows_verbatim_prefix(aer_exe.to_path_buf()).to_string_lossy(),
-    )];
+    let mut parts = vec![shell_quote_posix(&normalize_path_for_posix_shell(aer_exe))];
     if let Some(cfg) = config_override {
         parts.push("--config".to_owned());
-        parts.push(shell_quote_posix(
-            &strip_windows_verbatim_prefix(cfg.to_path_buf()).to_string_lossy(),
-        ));
+        parts.push(shell_quote_posix(&normalize_path_for_posix_shell(cfg)));
     }
     parts.push("hook".to_owned());
     parts.push("claude-pretool".to_owned());
@@ -941,7 +1036,7 @@ fn remove_codex_toml_mcp(
 
 fn check_mcp_registered(client: ClientKind, path: &Path) -> Result<bool, String> {
     match client {
-        ClientKind::Claude | ClientKind::Cursor => {
+        ClientKind::Antigravity | ClientKind::Claude | ClientKind::Cursor => {
             let root = read_json_object_or_empty(path).map_err(|e| e.message)?;
             Ok(lookup_json_path(&root, &["mcpServers", "aer"]).is_some())
         }
@@ -1064,7 +1159,31 @@ fn write_file_atomically_with_backup(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("config");
-        let bak = parent.join(format!("{name}.aer-backup"));
+        let primary_bak = parent.join(format!("{name}.aer-backup"));
+        // Preserve the original pre-AER `.aer-backup` snapshot rather than
+        // clobbering it on subsequent `--force` or `unintegrate` writes.
+        let bak = if primary_bak.symlink_metadata().is_ok() {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            static BAK_SEQ: AtomicU64 = AtomicU64::new(0);
+            let bseq = BAK_SEQ.fetch_add(1, Ordering::Relaxed);
+            parent.join(format!("{name}.aer-backup.{ts}.{bseq}"))
+        } else {
+            primary_bak
+        };
+        if let Ok(meta) = bak.symlink_metadata()
+            && meta.file_type().is_symlink()
+        {
+            return Err(CliError::new(
+                ErrorCategory::IoError,
+                format!(
+                    "refusing to write backup to symlink target {}",
+                    bak.display()
+                ),
+            ));
+        }
         fs::copy(path, &bak).map_err(|err| {
             CliError::new(
                 ErrorCategory::IoError,
@@ -1120,6 +1239,42 @@ fn restrict_backup_permissions(path: &Path) {
 #[cfg(not(unix))]
 fn restrict_backup_permissions(_path: &Path) {}
 
+fn find_client_binary(client: ClientKind, home: &Path) -> Option<PathBuf> {
+    if let Some(found) = find_binary_in_path(client.cli_binary_names()) {
+        return Some(found);
+    }
+    if client == ClientKind::Antigravity {
+        #[cfg(windows)]
+        {
+            let candidates = [
+                env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .map(|p| p.join("agy").join("bin").join("agy.exe")),
+                Some(
+                    home.join("AppData")
+                        .join("Local")
+                        .join("agy")
+                        .join("bin")
+                        .join("agy.exe"),
+                ),
+            ];
+            for cand in candidates.into_iter().flatten() {
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let cand = home.join(".local").join("bin").join("agy");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 fn find_binary_in_path(names: &[&str]) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
@@ -1138,6 +1293,222 @@ fn find_binary_in_path(names: &[&str]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+const AER_RULE_BEGIN: &str = "<!-- aer:rules:begin -->";
+const AER_RULE_END: &str = "<!-- aer:rules:end -->";
+const AER_OWNED_RULE_HEADER: &str = "<!-- aer:owned-rule:v1 -->";
+
+const AER_RULE_BODY: &str = "# AER (`aer` MCP)\n\n\
+- Combine multiple read-only repo checks in ONE call via `aer_native(op=\"batch\", cwd=\".\", steps=[...])` (`search_text`, `count_lines`, `find_files`, `read_file`, `log_query`, `repo_inspect`, `repo_overview`).\n\
+- For multi-field log triage, pass `extract_fields: [\"ip\",\"path\"]` and `max_samples: 0` in ONE `log_query` call.\n\
+- Use `aer_execute` for approved commands that may spawn orphan children, and `aer_execute_batch(mode=\"parallel\", cwd=\".\", commands=[...])` for parallel read-only git/cli queries.\n\
+- Trust `ok: true` AER results without redundant shell cross-checks. For file edits or unapproved tools, use built-in tools directly.\n";
+
+pub fn client_rules_path(
+    client: ClientKind,
+    scope: IntegrationScope,
+    home: &Path,
+    project: &Path,
+) -> (PathBuf, bool) {
+    // Second bool: true = dedicated AER-owned rule file; false = marked block in shared AGENTS.md
+    match (client, scope) {
+        (ClientKind::Antigravity, IntegrationScope::User) => (
+            home.join(".gemini")
+                .join("config")
+                .join("rules")
+                .join("aer.md"),
+            true,
+        ),
+        (ClientKind::Antigravity, IntegrationScope::Project) => {
+            (project.join(".agents").join("rules").join("aer.md"), true)
+        }
+        (ClientKind::Claude, IntegrationScope::User) => {
+            (home.join(".claude").join("rules").join("aer.md"), true)
+        }
+        (ClientKind::Claude, IntegrationScope::Project) => {
+            (project.join(".claude").join("rules").join("aer.md"), true)
+        }
+        (ClientKind::Cursor, IntegrationScope::User) => {
+            (home.join(".cursor").join("rules").join("aer.mdc"), true)
+        }
+        (ClientKind::Cursor, IntegrationScope::Project) => {
+            (project.join(".cursor").join("rules").join("aer.mdc"), true)
+        }
+        (ClientKind::Codex, IntegrationScope::User) => {
+            (home.join(".codex").join("AGENTS.md"), false)
+        }
+        (ClientKind::Codex, IntegrationScope::Project) => (project.join("AGENTS.md"), false),
+        (ClientKind::OpenCode, IntegrationScope::User) => (
+            home.join(".config").join("opencode").join("AGENTS.md"),
+            false,
+        ),
+        (ClientKind::OpenCode, IntegrationScope::Project) => (project.join("AGENTS.md"), false),
+    }
+}
+
+fn render_owned_rule_content(client: ClientKind) -> String {
+    match client {
+        ClientKind::Antigravity => {
+            format!("---\ntrigger: always_on\n---\n{AER_OWNED_RULE_HEADER}\n{AER_RULE_BODY}")
+        }
+        ClientKind::Cursor => {
+            format!(
+                "---\ndescription: AER execution engine guidance\nalwaysApply: true\n---\n{AER_OWNED_RULE_HEADER}\n{AER_RULE_BODY}"
+            )
+        }
+        _ => format!("{AER_OWNED_RULE_HEADER}\n{AER_RULE_BODY}"),
+    }
+}
+
+fn render_marked_block() -> String {
+    format!("{AER_RULE_BEGIN}\n{AER_RULE_BODY}{AER_RULE_END}\n")
+}
+
+fn upsert_aer_awareness_rules(
+    client: ClientKind,
+    home: &Path,
+    project: &Path,
+    opts: &IntegrationOptions,
+) -> Result<(PathBuf, ActionStatus), CliError> {
+    let (path, owned_file) = client_rules_path(client, opts.scope, home, project);
+    if owned_file {
+        let desired = render_owned_rule_content(client);
+        if path.is_file() {
+            let existing = fs::read_to_string(&path).unwrap_or_default();
+            if existing == desired {
+                return Ok((path, ActionStatus::AlreadyConfigured));
+            }
+            if !existing.contains(AER_OWNED_RULE_HEADER) && !opts.force {
+                return Err(CliError::new(
+                    ErrorCategory::ConfigInvalid,
+                    format!(
+                        "existing user-managed rule file at {} is not AER-owned (use --force to overwrite)",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        if opts.dry_run {
+            return Ok((path, ActionStatus::WouldInstall));
+        }
+        let _ = write_file_atomically_with_backup(&path, &desired)?;
+        Ok((path, ActionStatus::Installed))
+    } else {
+        let block = render_marked_block();
+        let existing = if path.is_file() {
+            fs::read_to_string(&path).map_err(|err| {
+                CliError::new(
+                    ErrorCategory::IoError,
+                    format!("failed to read {}: {err}", path.display()),
+                )
+            })?
+        } else {
+            String::new()
+        };
+        let updated = if let (Some(st), Some(en)) =
+            (existing.find(AER_RULE_BEGIN), existing.find(AER_RULE_END))
+            && en > st
+        {
+            let after_end = en + AER_RULE_END.len();
+            let after_nl = if existing[after_end..].starts_with('\n') {
+                after_end + 1
+            } else {
+                after_end
+            };
+            let mut s = String::with_capacity(existing.len() + block.len());
+            s.push_str(&existing[..st]);
+            s.push_str(&block);
+            s.push_str(&existing[after_nl..]);
+            s
+        } else if existing.is_empty() {
+            block
+        } else {
+            let sep = if existing.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            format!("{existing}{sep}{block}")
+        };
+        if updated == existing {
+            return Ok((path, ActionStatus::AlreadyConfigured));
+        }
+        if opts.dry_run {
+            return Ok((path, ActionStatus::WouldInstall));
+        }
+        let _ = write_file_atomically_with_backup(&path, &updated)?;
+        Ok((path, ActionStatus::Installed))
+    }
+}
+
+fn remove_aer_awareness_rules(
+    client: ClientKind,
+    home: &Path,
+    project: &Path,
+    opts: &IntegrationOptions,
+) -> Result<Option<(PathBuf, ActionStatus)>, CliError> {
+    let (path, owned_file) = client_rules_path(client, opts.scope, home, project);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let existing = fs::read_to_string(&path).map_err(|err| {
+        CliError::new(
+            ErrorCategory::IoError,
+            format!("failed to read {}: {err}", path.display()),
+        )
+    })?;
+    if owned_file {
+        if !existing.contains(AER_OWNED_RULE_HEADER) && !opts.force {
+            return Ok(None);
+        }
+        if opts.dry_run {
+            return Ok(Some((path, ActionStatus::WouldRemove)));
+        }
+        fs::remove_file(&path).map_err(|err| {
+            CliError::new(
+                ErrorCategory::IoError,
+                format!("failed to remove {}: {err}", path.display()),
+            )
+        })?;
+        Ok(Some((path, ActionStatus::Removed)))
+    } else if let (Some(st), Some(en)) =
+        (existing.find(AER_RULE_BEGIN), existing.find(AER_RULE_END))
+        && en > st
+    {
+        if opts.dry_run {
+            return Ok(Some((path, ActionStatus::WouldRemove)));
+        }
+        let after_end = en + AER_RULE_END.len();
+        let after_nl = if existing[after_end..].starts_with('\n') {
+            after_end + 1
+        } else {
+            after_end
+        };
+        let mut remaining = String::new();
+        remaining.push_str(existing[..st].trim_end_matches('\n'));
+        let tail = existing[after_nl..].trim_start_matches('\n');
+        if !remaining.is_empty() && !tail.is_empty() {
+            remaining.push_str("\n\n");
+        }
+        remaining.push_str(tail);
+        if remaining.trim().is_empty() {
+            fs::remove_file(&path).map_err(|err| {
+                CliError::new(
+                    ErrorCategory::IoError,
+                    format!("failed to remove empty {}: {err}", path.display()),
+                )
+            })?;
+        } else {
+            if !remaining.ends_with('\n') {
+                remaining.push('\n');
+            }
+            let _ = write_file_atomically_with_backup(&path, &remaining)?;
+        }
+        Ok(Some((path, ActionStatus::Removed)))
+    } else {
+        Ok(None)
+    }
 }
 
 fn probe_binary_version(bin: &Path) -> Option<String> {

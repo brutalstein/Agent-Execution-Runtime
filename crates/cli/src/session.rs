@@ -13,7 +13,8 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
         Arc, RwLock,
@@ -24,10 +25,13 @@ use std::{
 
 use aer_protocol::{Limits, OperatorPolicy, Request, Requirements, admit};
 use aer_runtime::{CancellationToken, Receipt, Runtime};
+use sha2::{Digest, Sha256};
 
 use crate::{
     config::OperatorConfig,
     error::{CliError, ErrorCategory},
+    native_ops::WorkspaceGuard,
+    persistent_index::FileChangeStamp,
 };
 
 /// Default upper bound on simultaneous in-flight executions per session.
@@ -35,15 +39,27 @@ pub const DEFAULT_MAX_CONCURRENCY: usize = 8;
 /// Hard ceiling on configured per-session concurrency to prevent unbounded thread/process creation.
 pub const HARD_MAX_CONCURRENCY: usize = 32;
 
+/// Cryptographic content-backed file fingerprint so same-length, same-mtime
+/// overwrites and atomic replacements are always detected cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileFingerprint {
     len: u64,
     modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    change_stamp: Option<FileChangeStamp>,
+    digest: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExeRecord {
+    fp: FileFingerprint,
+    parent_modified: Option<SystemTime>,
 }
 
 impl FileFingerprint {
-    fn of(path: &Path) -> Result<Self, CliError> {
-        let meta = fs::metadata(path).map_err(|err| {
+    /// Full SHA-256 content fingerprint (used for operator configuration files).
+    fn of_full(path: &Path) -> Result<Self, CliError> {
+        let mut file = File::open(path).map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 CliError::new(
                     ErrorCategory::ConfigMissing,
@@ -53,21 +69,84 @@ impl FileFingerprint {
             } else {
                 CliError::new(
                     ErrorCategory::IoError,
-                    format!("failed to stat {}: {err}", path.display()),
+                    format!("failed to open {}: {err}", path.display()),
                 )
             }
         })?;
+        let meta = file.metadata().map_err(|err| {
+            CliError::new(
+                ErrorCategory::IoError,
+                format!("failed to stat {}: {err}", path.display()),
+            )
+        })?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = file.read(&mut buf).map_err(|err| {
+                CliError::new(
+                    ErrorCategory::IoError,
+                    format!("failed to read {}: {err}", path.display()),
+                )
+            })?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let digest: [u8; 32] = hasher.finalize().into();
+        let change_stamp = FileChangeStamp::query(path);
         Ok(Self {
             len: meta.len(),
             modified: meta.modified().ok(),
+            created: meta.created().ok(),
+            change_stamp,
+            digest,
         })
     }
 
-    fn of_optional(path: &Path) -> Option<Self> {
-        let meta = fs::metadata(path).ok()?;
+    /// Fast bounded-window SHA-256 fingerprint for executables (full digest up
+    /// to 128 KiB; head 32 KiB + mid 16 KiB + tail 32 KiB + exact length for
+    /// larger binaries). Detects both metadata and same-mtime in-place swaps.
+    fn of_executable_optional(path: &Path) -> Option<Self> {
+        let mut file = File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        let len = meta.len();
+        let mut hasher = Sha256::new();
+        hasher.update(len.to_le_bytes());
+
+        if len <= 128 * 1024 {
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = file.read(&mut buf).ok()?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+        } else {
+            let mut head = [0u8; 32 * 1024];
+            let n = file.read(&mut head).ok()?;
+            hasher.update(&head[..n]);
+
+            let mid_pos = len / 2;
+            file.seek(SeekFrom::Start(mid_pos)).ok()?;
+            let mut mid = [0u8; 16 * 1024];
+            let n = file.read(&mut mid).ok()?;
+            hasher.update(&mid[..n]);
+
+            file.seek(SeekFrom::End(-(32 * 1024))).ok()?;
+            let mut tail = [0u8; 32 * 1024];
+            let n = file.read(&mut tail).ok()?;
+            hasher.update(&tail[..n]);
+        }
+
+        let change_stamp = FileChangeStamp::query(path);
         Some(Self {
-            len: meta.len(),
+            len,
             modified: meta.modified().ok(),
+            created: meta.created().ok(),
+            change_stamp,
+            digest: hasher.finalize().into(),
         })
     }
 }
@@ -79,9 +158,11 @@ type PlatformBackend = aer_backend_unix::UnixBackend;
 
 struct SessionSnapshot {
     config_fingerprint: Option<FileFingerprint>,
-    exe_fingerprints: BTreeMap<String, Option<FileFingerprint>>,
+    config_digest_hex: Arc<str>,
+    exe_fingerprints: BTreeMap<String, Option<ExeRecord>>,
     config: OperatorConfig,
     policy: OperatorPolicy,
+    workspace_guard: Option<Arc<WorkspaceGuard>>,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     master_backend: Option<PlatformBackend>,
 }
@@ -90,16 +171,57 @@ impl SessionSnapshot {
     fn build(
         config: OperatorConfig,
         config_fingerprint: Option<FileFingerprint>,
+        session_id: u64,
     ) -> Result<Self, CliError> {
         let policy = config.policy.to_operator_policy();
+        let config_digest_hex: Arc<str> = if let Some(fp) = config_fingerprint {
+            let mut out = String::with_capacity(64);
+            for b in fp.digest {
+                use std::fmt::Write;
+                let _ = write!(out, "{b:02x}");
+            }
+            Arc::from(out)
+        } else {
+            Arc::from(format!("inmem-{session_id}"))
+        };
+
+        let mut ws_roots = Vec::new();
+        if !config.native_workspaces.is_empty() {
+            // Explicit operator-authorized native workspaces take strict precedence
+            // so unrelated approved executables do not silently expand read scope.
+            for candidate in &config.native_workspaces {
+                if !ws_roots.contains(candidate) {
+                    ws_roots.push(candidate.clone());
+                }
+            }
+        } else if config.policy.allow_trusted_local {
+            // Backwards-compatible trusted-local scope derived from approved program workspaces.
+            for prog in config.programs.values() {
+                for candidate in std::iter::once(&prog.cwd).chain(prog.allowed_cwds.iter()) {
+                    if !ws_roots.contains(candidate) {
+                        ws_roots.push(candidate.clone());
+                    }
+                }
+            }
+        }
+        let workspace_guard = WorkspaceGuard::new(ws_roots).ok().map(Arc::new);
+
         let exe_fingerprints = config
             .programs
             .iter()
             .map(|(alias, prog)| {
-                (
-                    alias.clone(),
-                    FileFingerprint::of_optional(&prog.executable),
-                )
+                let rec = FileFingerprint::of_executable_optional(&prog.executable).map(|fp| {
+                    let parent_modified = prog
+                        .executable
+                        .parent()
+                        .and_then(|p| std::fs::metadata(p).ok())
+                        .and_then(|m| m.modified().ok());
+                    ExeRecord {
+                        fp,
+                        parent_modified,
+                    }
+                });
+                (alias.clone(), rec)
             })
             .collect();
 
@@ -120,9 +242,11 @@ impl SessionSnapshot {
 
         Ok(Self {
             config_fingerprint,
+            config_digest_hex,
             exe_fingerprints,
             config,
             policy,
+            workspace_guard,
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             master_backend,
         })
@@ -132,9 +256,27 @@ impl SessionSnapshot {
         let Some(prog) = self.config.programs.get(alias) else {
             return false;
         };
-        let expected = self.exe_fingerprints.get(alias).copied().flatten();
-        let current = FileFingerprint::of_optional(&prog.executable);
-        expected.is_some() && expected == current
+        let Some(expected) = self.exe_fingerprints.get(alias).copied().flatten() else {
+            return false;
+        };
+        // Fast reliable-stamp check avoids re-reading 80 KiB + SHA-256 of unchanged
+        // executables on every warm call while catching same-size timestamp-preserving
+        // overwrites via NTFS ChangeTime / POSIX ctime + file identity.
+        if let Some(prev_stamp) = expected.fp.change_stamp
+            && let Some(live_stamp) = FileChangeStamp::query(&prog.executable)
+            && prev_stamp.strictly_matches(&live_stamp)
+        {
+            let cur_parent_mod = prog
+                .executable
+                .parent()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .and_then(|m| m.modified().ok());
+            if cur_parent_mod == expected.parent_modified {
+                return true;
+            }
+        }
+        let current = FileFingerprint::of_executable_optional(&prog.executable);
+        current == Some(expected.fp)
     }
 }
 
@@ -202,9 +344,10 @@ impl WarmSession {
 
     /// Create an in-memory warm session from an already-loaded [`OperatorConfig`].
     pub fn from_config(config: OperatorConfig, max_concurrency: usize) -> Result<Self, CliError> {
-        let snap = Arc::new(SessionSnapshot::build(config, None)?);
+        let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        let snap = Arc::new(SessionSnapshot::build(config, None, session_id)?);
         Ok(Self {
-            session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+            session_id,
             config_path: None,
             snapshot: RwLock::new(Some(snap)),
             max_concurrency: max_concurrency.clamp(1, HARD_MAX_CONCURRENCY),
@@ -261,6 +404,90 @@ impl WarmSession {
         Ok(self.load_or_refresh(None)?.config.clone())
     }
 
+    /// Return the pre-canonicalized [`WorkspaceGuard`], configuration digest,
+    /// and operator-mandated cache consistency floor from the current validated
+    /// snapshot while strictly enforcing quarantine, trusted-local policy, and
+    /// isolation requirements.
+    pub fn native_context(
+        &self,
+    ) -> Result<
+        (
+            Arc<WorkspaceGuard>,
+            Arc<str>,
+            crate::cache::CacheConsistencyMode,
+        ),
+        CliError,
+    > {
+        if self.is_quarantined() {
+            return Err(CliError::new(
+                ErrorCategory::BackendUnavailable,
+                "execution session is quarantined after an unconfirmed cleanup",
+            )
+            .with_hint(
+                "Restart the AER session after resolving the unconfirmed process cleanup.",
+            ));
+        }
+        let snap = self.load_or_refresh(None)?;
+        if !snap.policy.allow_trusted_local {
+            return Err(CliError::new(
+                ErrorCategory::AuthorizationRejected,
+                "native operations require explicit operator `allow_trusted_local = true` authorization",
+            )
+            .with_hint("Run `aer init --trusted-local` and explicitly approve a workspace."));
+        }
+        if snap.config.defaults.isolation == crate::config::ConfigIsolation::Required {
+            return Err(CliError::new(
+                ErrorCategory::AuthorizationRejected,
+                "native in-process operations cannot satisfy `isolation = \"required\"`",
+            )
+            .with_hint(
+                "Configure `defaults.isolation = \"trusted-local\"` when native in-process workspace operations are authorized.",
+            ));
+        }
+        let guard = snap.workspace_guard.clone().ok_or_else(|| {
+            CliError::new(
+                ErrorCategory::AuthorizationRejected,
+                "no authorized workspace directories are configured for native operations",
+            )
+            .with_hint(
+                "Authorize a workspace via `aer workspace allow --path .`, `aer profile apply --cwd . --yes`, or `aer approve`.",
+            )
+        })?;
+        // Operator policy: explicit `defaults.cache_consistency` in config.toml
+        // takes precedence (combined with env floor if env is stricter); otherwise
+        // falls back to `AER_CACHE_CONSISTENCY` or conservative `Strict`.
+        let env_mode = std::env::var("AER_CACHE_CONSISTENCY")
+            .ok()
+            .and_then(|v| crate::cache::CacheConsistencyMode::parse(&v));
+        let effective_policy = match (snap.config.defaults.cache_consistency, env_mode) {
+            (Some(cfg_m), Some(env_m)) => {
+                if env_m.strength() >= cfg_m.strength() {
+                    env_m
+                } else {
+                    cfg_m
+                }
+            }
+            (Some(cfg_m), None) => cfg_m,
+            (None, Some(env_m)) => env_m,
+            (None, None) => crate::cache::CacheConsistencyMode::Strict,
+        };
+        Ok((guard, Arc::clone(&snap.config_digest_hex), effective_policy))
+    }
+
+    /// Return the deduplicated list of operator-authorized canonical workspace
+    /// roots across all approved programs in the current snapshot.
+    pub fn authorized_workspaces(&self) -> Result<Vec<PathBuf>, CliError> {
+        let (guard, _, _) = self.native_context()?;
+        Ok(guard.roots().to_vec())
+    }
+
+    /// Return the current configuration content fingerprint (hex-encoded SHA-256)
+    /// for dependency-aware cache keys.
+    pub fn config_digest_hex(&self) -> Result<String, CliError> {
+        let snap = self.load_or_refresh(None)?;
+        Ok(snap.config_digest_hex.to_string())
+    }
+
     fn try_acquire_slot(&self) -> Result<ConcurrencyPermit<'_>, CliError> {
         loop {
             let cur = self.active.load(Ordering::Acquire);
@@ -301,7 +528,25 @@ impl WarmSession {
             });
         };
 
-        let disk_fp = FileFingerprint::of(path)?;
+        // Fast path: avoid re-reading and SHA-256 hashing `config.toml` on every
+        // warm call ONLY when reliable OS identity + change timestamp strictly match
+        // outside the racy window. Any unreliable FS, racy window, or change falls back
+        // to full SHA-256 verification.
+        if let Ok(guard) = self.snapshot.read()
+            && let Some(existing) = guard.as_ref()
+            && let Some(prev_fp) = existing.config_fingerprint
+            && let Some(prev_stamp) = prev_fp.change_stamp
+            && let Some(live_stamp) = FileChangeStamp::query(path)
+            && prev_stamp.strictly_matches(&live_stamp)
+            && check_alias.is_none_or(|alias| {
+                !existing.config.programs.contains_key(alias)
+                    || existing.executable_unchanged(alias)
+            })
+        {
+            return Ok(Arc::clone(existing));
+        }
+
+        let disk_fp = FileFingerprint::of_full(path)?;
         if let Ok(guard) = self.snapshot.read()
             && let Some(existing) = guard.as_ref()
             && existing.config_fingerprint == Some(disk_fp)
@@ -317,7 +562,7 @@ impl WarmSession {
         let mut guard = self.snapshot.write().map_err(|_| {
             CliError::new(ErrorCategory::BackendUnavailable, "session lock poisoned")
         })?;
-        let fresh_fp = FileFingerprint::of(path)?;
+        let fresh_fp = FileFingerprint::of_full(path)?;
         if let Some(existing) = guard.as_ref()
             && existing.config_fingerprint == Some(fresh_fp)
             && check_alias.is_none_or(|alias| {
@@ -328,7 +573,11 @@ impl WarmSession {
             return Ok(Arc::clone(existing));
         }
         let cfg = OperatorConfig::load(path)?;
-        let snap = Arc::new(SessionSnapshot::build(cfg, Some(fresh_fp))?);
+        let snap = Arc::new(SessionSnapshot::build(
+            cfg,
+            Some(fresh_fp),
+            self.session_id,
+        )?);
         *guard = Some(Arc::clone(&snap));
         self.reloads.fetch_add(1, Ordering::AcqRel);
         Ok(snap)
@@ -352,6 +601,16 @@ impl WarmSession {
         }
 
         let _permit = self.try_acquire_slot()?;
+        // Re-check quarantine after acquiring permit to close concurrent quarantine races.
+        if self.is_quarantined() {
+            return Err(CliError::new(
+                ErrorCategory::BackendUnavailable,
+                "execution session is quarantined after an unconfirmed cleanup",
+            )
+            .with_hint(
+                "Start a fresh session after investigating any orphaned processes or resources.",
+            ));
+        }
         let snap = self.load_or_refresh(Some(&req.program))?;
 
         let base_req = snap.config.defaults.requirements();
@@ -372,20 +631,25 @@ impl WarmSession {
         let policy = snap.policy;
         let requested_cwd = req.cwd.as_deref();
 
-        // Determine if we can take the zero-syscall warm master backend path:
-        // possible when the alias is approved, no non-default cwd override is requested,
-        // and the master backend was prebuilt cleanly.
-        let use_default_cwd = match (snap.config.programs.get(&request.program), requested_cwd) {
-            (Some(_), None) => true,
-            (Some(prog), Some(dir)) => prog.resolve_authorized_cwd(Some(dir))?.1,
-            (None, _) => false,
+        // Authorize requested cwd against operator-approved workspace scopes up front.
+        // Both default cwd AND authorized subdirectory overrides can reuse the
+        // pre-validated master backend in O(1) without re-verifying binaries or envs.
+        let authorized_cwd = match (snap.config.programs.get(&request.program), requested_cwd) {
+            (Some(_), None) => Some((None, true)),
+            (Some(prog), Some(dir)) => {
+                let (eff, is_default) = prog.resolve_authorized_cwd(Some(dir))?;
+                Some(((!is_default).then_some(eff), is_default))
+            }
+            (None, _) => None,
         };
 
         #[cfg(windows)]
-        let (backend, warm_hit) = if use_default_cwd
+        let (backend, warm_hit) = if let Some((cwd_override, _)) = &authorized_cwd
             && let Some(master) = snap.master_backend.as_ref()
-            && let Ok(cloned) = master.try_clone_session()
-        {
+            && let Ok(cloned) = match cwd_override {
+                None => master.try_clone_session().map_err(|_| ()),
+                Some(dir) => master.try_clone_session_with_cwd(dir).map_err(|_| ()),
+            } {
             (cloned, true)
         } else {
             let backend = match crate::engine::build_windows_backend(
@@ -413,10 +677,12 @@ impl WarmSession {
         };
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let (backend, warm_hit) = if use_default_cwd
+        let (backend, warm_hit) = if let Some((cwd_override, _)) = &authorized_cwd
             && let Some(master) = snap.master_backend.as_ref()
-            && let Ok(cloned) = master.try_clone_session()
-        {
+            && let Ok(cloned) = match cwd_override {
+                None => master.try_clone_session().map_err(|_| ()),
+                Some(dir) => master.try_clone_session_with_cwd(dir).map_err(|_| ()),
+            } {
             (cloned, true)
         } else {
             let backend = match crate::engine::build_unix_backend(
@@ -445,7 +711,7 @@ impl WarmSession {
 
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
-            let _ = (request, policy, use_default_cwd, cancellation);
+            let _ = (request, policy, authorized_cwd, cancellation);
             return Err(CliError::new(
                 ErrorCategory::UnsupportedPlatform,
                 "no native backend is available on this platform",
@@ -454,6 +720,13 @@ impl WarmSession {
 
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
+            // Final pre-dispatch quarantine barrier.
+            if self.is_quarantined() {
+                return Err(CliError::new(
+                    ErrorCategory::BackendUnavailable,
+                    "execution session is quarantined after an unconfirmed cleanup",
+                ));
+            }
             let mut runtime = Runtime::new(backend, policy);
             let receipt = runtime
                 .execute(request, cancellation)

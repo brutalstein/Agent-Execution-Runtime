@@ -17,6 +17,37 @@ use crate::{
     error::{CliError, ErrorCategory},
 };
 
+/// Shell built-ins whose semantics depend on mutating or inspecting the
+/// caller's shell state; never transparently reroute them away from the shell.
+const SHELL_BUILTINS_DENYLIST: &[&str] = &[
+    ".", "alias", "bg", "builtin", "cd", "command", "declare", "dirs", "eval", "exec", "exit",
+    "export", "fg", "hash", "history", "jobs", "kill", "local", "popd", "pushd", "pwd", "read",
+    "readonly", "return", "set", "shift", "source", "trap", "type", "typeset", "ulimit", "umask",
+    "unalias", "unset", "wait",
+];
+
+fn strip_exe_suffix_ci(s: &str) -> Option<&str> {
+    if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".exe") {
+        Some(&s[..s.len() - 4])
+    } else {
+        None
+    }
+}
+
+/// Normalize a host filesystem path for emission into a POSIX shell command
+/// string (`\\?\C:\foo` -> `C:/foo` on Windows; untouched on Unix).
+pub fn normalize_path_for_posix_shell(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        stripped.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        raw.into_owned()
+    }
+}
 /// Result of classifying a shell command string without executing it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
@@ -73,17 +104,22 @@ pub fn classify_shell_command(
         };
     }
 
-    // Prevent recursive interception of AER itself.
+    // Prevent recursive interception of AER itself or shell state built-ins.
     let lower = raw_prog.to_ascii_lowercase();
     if lower == "aer" || lower == "aer.exe" {
         return RouteDecision::Passthrough {
             reason: "recursive_aer_invocation",
         };
     }
+    if SHELL_BUILTINS_DENYLIST.contains(&lower.as_str()) {
+        return RouteDecision::Passthrough {
+            reason: "shell_builtin",
+        };
+    }
 
     let alias = if config.programs.contains_key(raw_prog) {
         raw_prog.clone()
-    } else if let Some(stripped) = raw_prog.strip_suffix(".exe")
+    } else if let Some(stripped) = strip_exe_suffix_ci(raw_prog)
         && config.programs.contains_key(stripped)
     {
         stripped.to_owned()
@@ -224,15 +260,15 @@ pub fn build_routed_command(
     args: &[String],
 ) -> String {
     let mut parts = Vec::with_capacity(args.len() + 8);
-    parts.push(shell_quote_posix(&aer_exe.to_string_lossy()));
+    parts.push(shell_quote_posix(&normalize_path_for_posix_shell(aer_exe)));
     if let Some(cfg) = config_path {
         parts.push("--config".to_owned());
-        parts.push(shell_quote_posix(&cfg.to_string_lossy()));
+        parts.push(shell_quote_posix(&normalize_path_for_posix_shell(cfg)));
     }
     parts.push("run".to_owned());
     if let Some(dir) = cwd {
         parts.push("--cwd".to_owned());
-        parts.push(shell_quote_posix(&dir.to_string_lossy()));
+        parts.push(shell_quote_posix(&normalize_path_for_posix_shell(dir)));
     }
     parts.push("--".to_owned());
     parts.push(shell_quote_posix(alias));

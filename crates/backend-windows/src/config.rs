@@ -143,6 +143,14 @@ impl ApprovedProgram {
         &self.environment
     }
 
+    pub(crate) fn with_cwd(&self, cwd: Vec<u16>) -> Self {
+        Self {
+            executable: self.executable.clone(),
+            cwd,
+            environment: self.environment.clone(),
+        }
+    }
+
     /// Zero-allocation check that the encoded Windows UTF-16 command line fits
     /// within the Win32 `CreateProcessW` 32,767 UTF-16 unit limit.
     pub(crate) fn command_line_fits(&self, args: &[String]) -> bool {
@@ -222,6 +230,7 @@ pub(crate) fn to_configured_limits(limits: JobLimits) -> ConfiguredResourceLimit
 /// This is not an executable integrity check, filesystem fence or sandbox.
 pub struct WindowsBackend {
     programs: Arc<BTreeMap<String, ApprovedProgram>>,
+    cwd_override: Option<Vec<u16>>,
     job_limits: JobLimits,
     unavailable: bool,
 }
@@ -237,6 +246,7 @@ impl WindowsBackend {
     ) -> Result<Self, ConfigError> {
         let backend = Self {
             programs: Arc::new(BTreeMap::new()),
+            cwd_override: None,
             job_limits: JobLimits::default(),
             unavailable: false,
         };
@@ -270,6 +280,27 @@ impl WindowsBackend {
         }
         Ok(Self {
             programs: Arc::clone(&self.programs),
+            cwd_override: self.cwd_override.clone(),
+            job_limits: self.job_limits,
+            unavailable: false,
+        })
+    }
+
+    /// Clone an unquarantined backend handle sharing its validated immutable
+    /// program table in O(1), applying an already-authorized canonical working
+    /// directory override without re-validating executables or environment blocks.
+    pub fn try_clone_session_with_cwd(&self, cwd: &Path) -> Result<Self, ConfigError> {
+        if self.unavailable {
+            return Err(ConfigError::InvalidWorkingDirectory);
+        }
+        let canon = canonical_drive_path(cwd).ok_or(ConfigError::InvalidWorkingDirectory)?;
+        if !canon.is_dir() {
+            return Err(ConfigError::InvalidWorkingDirectory);
+        }
+        let wide = wide_path(&canon).ok_or(ConfigError::InvalidWorkingDirectory)?;
+        Ok(Self {
+            programs: Arc::clone(&self.programs),
+            cwd_override: Some(wide),
             job_limits: self.job_limits,
             unavailable: false,
         })
@@ -368,8 +399,12 @@ impl Backend for WindowsBackend {
                 resources: ResourceEvidence::requested_not_started(Some(requested)),
             };
         };
-        let (outcome, reusable) =
-            crate::native::execute(program, self.job_limits, command, request, control);
+        let (outcome, reusable) = if let Some(cwd) = &self.cwd_override {
+            let overridden = program.with_cwd(cwd.clone());
+            crate::native::execute(&overridden, self.job_limits, command, request, control)
+        } else {
+            crate::native::execute(program, self.job_limits, command, request, control)
+        };
         self.unavailable = !reusable;
         outcome
     }

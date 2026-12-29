@@ -5,13 +5,18 @@
 //! native backends (`aer-backend-windows`, `aer-backend-unix`).
 
 pub mod args;
+pub mod cache;
 pub mod config;
+pub mod context_engine;
 pub mod diagnostics;
 pub mod engine;
 pub mod error;
 pub mod integrations;
 pub mod mcp;
+pub mod native_ops;
 pub mod output;
+pub mod persistent_index;
+pub mod planner;
 pub mod profile;
 pub mod routing;
 pub mod session;
@@ -25,8 +30,8 @@ use serde::Serialize;
 use crate::{
     args::{Command, help_text, parse_args},
     config::{
-        OperatorConfig, approve_program_with_workspaces, init_config, remove_program,
-        resolve_config_path,
+        OperatorConfig, allow_native_workspace, approve_program_with_workspaces, init_config,
+        remove_program, resolve_config_path,
     },
     diagnostics::run_doctor,
     engine::{execute_request_with_cwd, plan_request_with_cwd},
@@ -154,9 +159,14 @@ fn execute_command(
         Command::Init {
             trusted_local,
             force,
+            workspaces,
         } => {
             let resolved = resolve_config_path(parsed.config.as_deref())?;
             let _cfg = init_config(&resolved.path, trusted_local, force)?;
+            let mut allowed_ws = Vec::new();
+            for ws in &workspaces {
+                allowed_ws.push(allow_native_workspace(&resolved.path, ws)?);
+            }
             match format {
                 OutputFormat::Json => print_json(&JsonSimpleOk {
                     schema_version: CLI_SCHEMA_VERSION,
@@ -182,10 +192,50 @@ fn execute_command(
                             "Mode: default-deny (no execution authorized until policy is granted)."
                         );
                     }
+                    for ws in &allowed_ws {
+                        println!("Authorized native workspace: {}", ws.display());
+                    }
                     println!("Next steps:");
                     println!("  1. Inspect status:  aer doctor");
                     println!("  2. Approve a tool:  aer approve <alias> --exe <path> --cwd <dir>");
                     println!("  3. Run a command:   aer run -- <alias> [args...]");
+                }
+            }
+            Ok(0)
+        }
+        Command::WorkspaceAllow { path } => {
+            let resolved = resolve_config_path(parsed.config.as_deref())?;
+            let canon = allow_native_workspace(&resolved.path, &path)?;
+            match format {
+                OutputFormat::Json => print_json(&JsonSimpleOk {
+                    schema_version: CLI_SCHEMA_VERSION,
+                    ok: true,
+                    message: "authorized native workspace".into(),
+                    path: Some(canon.display().to_string()),
+                })?,
+                OutputFormat::Text => {
+                    println!("Authorized native workspace: {}", canon.display());
+                }
+            }
+            Ok(0)
+        }
+        Command::WorkspaceList => {
+            let resolved = resolve_config_path(parsed.config.as_deref())?;
+            let cfg = OperatorConfig::load(&resolved.path)?;
+            match format {
+                OutputFormat::Json => print_json(&serde_json::json!({
+                    "schema_version": CLI_SCHEMA_VERSION,
+                    "ok": true,
+                    "native_workspaces": cfg.native_workspaces,
+                }))?,
+                OutputFormat::Text => {
+                    if cfg.native_workspaces.is_empty() {
+                        println!("No explicit native workspaces configured.");
+                    } else {
+                        for ws in &cfg.native_workspaces {
+                            println!("{}", ws.display());
+                        }
+                    }
                 }
             }
             Ok(0)
@@ -326,6 +376,7 @@ fn execute_command(
             cwd,
             timeout_ms,
             output_bytes,
+            output_mode,
             isolation,
             network,
         } => {
@@ -333,6 +384,8 @@ fn execute_command(
             let cfg = OperatorConfig::load(&resolved.path)?;
             let base_req = cfg.defaults.requirements();
             let base_lim = cfg.defaults.limits();
+            let prog_name = program.clone();
+            let prog_args = args.clone();
             let request = Request {
                 program,
                 args,
@@ -346,7 +399,59 @@ fn execute_command(
                 },
             };
             let receipt = execute_request_with_cwd(&cfg, request, cwd.as_deref(), cancellation)?;
-            emit_run_receipt(&receipt, format)
+            let mode = output_mode.unwrap_or(context_engine::OutputMode::Exact);
+            if mode == context_engine::OutputMode::Exact || format == OutputFormat::Json {
+                emit_run_receipt(&receipt, format)
+            } else {
+                let code = output::exit_code_for_outcome(receipt.outcome());
+                let exit_opt = match receipt.outcome() {
+                    aer_runtime::Outcome::Terminated(aer_runtime::Termination::Exited(
+                        aer_runtime::ExitReason::Code(c),
+                    )) => Some(c),
+                    _ => None,
+                };
+                if let aer_runtime::Output::Captured(cap) = receipt.output() {
+                    let processed = context_engine::process_output(
+                        &prog_name,
+                        &prog_args,
+                        cap.stdout(),
+                        cap.stderr(),
+                        exit_opt,
+                        mode,
+                        None,
+                    );
+                    print!("{}", processed.text);
+                }
+                Ok(code)
+            }
+        }
+        Command::Native { spec_json, fresh } => {
+            let resolved = resolve_config_path(parsed.config.as_deref())?;
+            let session = session::WarmSession::from_config_path(resolved.path, 1);
+            let workspaces = session.authorized_workspaces()?;
+            let guard = native_ops::WorkspaceGuard::new(workspaces)?;
+            let op: native_ops::NativeOp = serde_json::from_str(&spec_json).map_err(|err| {
+                CliError::new(
+                    ErrorCategory::InvalidRequest,
+                    format!("invalid native op JSON: {err}"),
+                )
+            })?;
+            let opts = native_ops::NativeExecOptions {
+                fresh,
+                config_digest: session.config_digest_hex().unwrap_or_default(),
+                ..native_ops::NativeExecOptions::default()
+            };
+            let receipt = native_ops::execute_native_op(&op, &guard, None, &opts, cancellation)?;
+            match format {
+                OutputFormat::Json => print_json(&receipt)?,
+                OutputFormat::Text => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&receipt.data).unwrap_or_else(|_| "{}".into())
+                    );
+                }
+            }
+            Ok(u8::try_from(receipt.exit_code).unwrap_or(1))
         }
         Command::Mcp { max_concurrency } => {
             serve_stdio(
@@ -362,6 +467,7 @@ fn execute_command(
             dry_run,
             force,
             with_hook,
+            with_rules,
             home,
             project,
         } => {
@@ -370,6 +476,7 @@ fn execute_command(
                 dry_run,
                 force,
                 with_hook,
+                with_rules,
                 home_override: home,
                 project_dir: project,
                 aer_exe_override: None,
@@ -415,6 +522,7 @@ fn execute_command(
                 dry_run,
                 force,
                 with_hook: false,
+                with_rules: false,
                 home_override: home,
                 project_dir: project,
                 aer_exe_override: None,
@@ -570,8 +678,9 @@ fn execute_command(
                 return Ok(0);
             };
             let mut input = Vec::new();
+            const MAX_HOOK_STDIN: usize = 256 * 1024;
             std::io::stdin()
-                .take(256 * 1024)
+                .take((MAX_HOOK_STDIN + 1) as u64)
                 .read_to_end(&mut input)
                 .map_err(|err| {
                     CliError::new(
@@ -579,6 +688,10 @@ fn execute_command(
                         format!("failed reading hook payload from stdin: {err}"),
                     )
                 })?;
+            // Oversized payloads pass through cleanly to the client's original execution path.
+            if input.len() > MAX_HOOK_STDIN {
+                return Ok(0);
+            }
             let aer_exe = std::env::current_exe().map_err(|err| {
                 CliError::new(
                     ErrorCategory::IoError,

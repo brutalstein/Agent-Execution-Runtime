@@ -1,0 +1,1272 @@
+{
+  "schema_version": "aer.phase4b.real_antigravity_pilot.v1",
+  "evidence_tag": "measured",
+  "client": "Google Antigravity CLI (agy --no-server)",
+  "client_version": "1.6.4",
+  "model": "claude-sonnet-5-5-low",
+  "model_disclosure": "Installed Antigravity CLI (agy) exposes Gemini and Claude models, not OpenAI Codex models. This experiment uses genuine Antigravity + claude-sonnet-5-5-low sessions rather than substituting separate Codex CLI and mislabeling it as Antigravity.",
+  "rtk_antigravity_status": "unsupported (RTK v1.4.0 ships as CLI wrapper/hook, not an Antigravity MCP server)",
+  "seed": 20260417,
+  "timeout_seconds": 150,
+  "subjects": {
+    "aer_phase4b": {
+      "binary": "aer.exe",
+      "sha256": "1740181667d7d63a1a8a82c767c28710eb03fb937874d8742d912244c501158c"
+    },
+    "fastsh_v2_0_3": {
+      "binary": "fastsh-windows-x86_64.exe",
+      "sha256": "3623fb92307a8c8a8ccd74666a30551531201717bc58008f7e88824d9c90a809"
+    }
+  },
+  "tasks": [
+    {
+      "id": "T1_symbol_audit",
+      "category": "repo_search_gitignore"
+    },
+    {
+      "id": "T2_top_file",
+      "category": "filesystem_traversal_line_count"
+    },
+    {
+      "id": "T3_log_60k",
+      "category": "large_log_diagnosis"
+    },
+    {
+      "id": "T4_orphan_worker",
+      "category": "orphan_pipe_process_execution"
+    },
+    {
+      "id": "T5_bugfix_verify",
+      "category": "code_bugfix_and_test"
+    }
+  ],
+  "aggregates": {
+    "natural": {
+      "stock": {
+        "sessions": 5,
+        "passed": 2,
+        "failed": 3,
+        "timeouts": 0,
+        "pass_rate_pct": 40.0,
+        "median_wall_seconds": 16.85,
+        "p95_wall_seconds": 19.115,
+        "mean_wall_seconds": 17.175,
+        "median_tool_duration_seconds": 0.0,
+        "mean_tool_calls": 0.6,
+        "total_error_tool_calls": 0,
+        "engine_selected_sessions": 0,
+        "engine_selection_rate_pct": 0.0,
+        "mean_engine_coverage_pct": 0.0,
+        "tokens_provider_reported": {
+          "median_input_tokens": 0.0,
+          "median_output_tokens": 0.0,
+          "median_cache_read_tokens": 0.0,
+          "median_total_tokens": 0.0,
+          "sum_total_tokens": 76334,
+          "api_cost_usd": "unavailable"
+        }
+      },
+      "fastsh": {
+        "sessions": 5,
+        "passed": 1,
+        "failed": 4,
+        "timeouts": 0,
+        "pass_rate_pct": 20.0,
+        "median_wall_seconds": 12.584,
+        "p95_wall_seconds": 19.417,
+        "mean_wall_seconds": 15.147,
+        "median_tool_duration_seconds": 0.0,
+        "mean_tool_calls": 0.6,
+        "total_error_tool_calls": 0,
+        "engine_selected_sessions": 0,
+        "engine_selection_rate_pct": 0.0,
+        "mean_engine_coverage_pct": 0.0,
+        "tokens_provider_reported": {
+          "median_input_tokens": 0.0,
+          "median_output_tokens": 0.0,
+          "median_cache_read_tokens": 0.0,
+          "median_total_tokens": 0.0,
+          "sum_total_tokens": 74753,
+          "api_cost_usd": "unavailable"
+        }
+      },
+      "aer4b": {
+        "sessions": 5,
+        "passed": 4,
+        "failed": 1,
+        "timeouts": 0,
+        "pass_rate_pct": 80.0,
+        "median_wall_seconds": 20.378,
+        "p95_wall_seconds": 21.33,
+        "mean_wall_seconds": 25.078,
+        "median_tool_duration_seconds": 3.107,
+        "mean_tool_calls": 1.6,
+        "total_error_tool_calls": 0,
+        "engine_selected_sessions": 0,
+        "engine_selection_rate_pct": 0.0,
+        "mean_engine_coverage_pct": 0.0,
+        "tokens_provider_reported": {
+          "median_input_tokens": 36329.0,
+          "median_output_tokens": 393.0,
+          "median_cache_read_tokens": 55441.0,
+          "median_total_tokens": 36765.0,
+          "sum_total_tokens": 186659,
+          "api_cost_usd": "unavailable"
+        }
+      }
+    },
+    "guided": {
+      "stock": {
+        "sessions": 5,
+        "passed": 1,
+        "failed": 4,
+        "timeouts": 0,
+        "pass_rate_pct": 20.0,
+        "median_wall_seconds": 11.462,
+        "p95_wall_seconds": 11.695,
+        "mean_wall_seconds": 13.472,
+        "median_tool_duration_seconds": 0.0,
+        "mean_tool_calls": 0.4,
+        "total_error_tool_calls": 0,
+        "engine_selected_sessions": 0,
+        "engine_selection_rate_pct": 0.0,
+        "mean_engine_coverage_pct": 0.0,
+        "tokens_provider_reported": {
+          "median_input_tokens": 0.0,
+          "median_output_tokens": 0.0,
+          "median_cache_read_tokens": 0.0,
+          "median_total_tokens": 0.0,
+          "sum_total_tokens": 37073,
+          "api_cost_usd": "unavailable"
+        }
+      },
+      "fastsh": {
+        "sessions": 5,
+        "passed": 4,
+        "failed": 1,
+        "timeouts": 0,
+        "pass_rate_pct": 80.0,
+        "median_wall_seconds": 19.509,
+        "p95_wall_seconds": 19.734,
+        "mean_wall_seconds": 17.744,
+        "median_tool_duration_seconds": 2.011,
+        "mean_tool_calls": 3,
+        "total_error_tool_calls": 3,
+        "engine_selected_sessions": 4,
+        "engine_selection_rate_pct": 80.0,
+        "mean_engine_coverage_pct": 31.67,
+        "tokens_provider_reported": {
+          "median_input_tokens": 37360.0,
+          "median_output_tokens": 518.0,
+          "median_cache_read_tokens": 148072.0,
+          "median_total_tokens": 37875.0,
+          "sum_total_tokens": 152714,
+          "api_cost_usd": "unavailable"
+        }
+      },
+      "aer4b": {
+        "sessions": 5,
+        "passed": 3,
+        "failed": 2,
+        "timeouts": 0,
+        "pass_rate_pct": 60.0,
+        "median_wall_seconds": 21.783,
+        "p95_wall_seconds": 24.525,
+        "mean_wall_seconds": 20.866,
+        "median_tool_duration_seconds": 3.663,
+        "mean_tool_calls": 4,
+        "total_error_tool_calls": 0,
+        "engine_selected_sessions": 4,
+        "engine_selection_rate_pct": 80.0,
+        "mean_engine_coverage_pct": 34.33,
+        "tokens_provider_reported": {
+          "median_input_tokens": 38616.0,
+          "median_output_tokens": 922.0,
+          "median_cache_read_tokens": 151050.0,
+          "median_total_tokens": 39538.0,
+          "sum_total_tokens": 158872,
+          "api_cost_usd": "unavailable"
+        }
+      }
+    }
+  },
+  "sessions": [
+    {
+      "task_id": "T5_bugfix_verify",
+      "task_category": "code_bugfix_and_test",
+      "arm": "aer4b",
+      "mode": "natural",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 20.378,
+      "timed_out": false,
+      "process_exit_code": 0,
+      "session_status": "SUCCESS",
+      "passed": true,
+      "scoring": {
+        "passed": true,
+        "independent_unittest_exit": 0,
+        "tests_intact": true,
+        "formatter_intact": true,
+        "reason": "exact_match"
+      },
+      "usage": {
+        "input_tokens": 38854,
+        "output_tokens": 393,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 101199,
+        "total_tokens": 39247,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 2,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 2.3053,
+      "tool_sequence": [
+        "run_command",
+        "run_command"
+      ]
+    },
+    {
+      "task_id": "T2_top_file",
+      "task_category": "filesystem_traversal_line_count",
+      "arm": "fastsh",
+      "mode": "guided",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 17.791,
+      "timed_out": false,
+      "process_exit_code": 0,
+      "session_status": "SUCCESS",
+      "passed": true,
+      "scoring": {
+        "passed": true,
+        "reason": "exact_match"
+      },
+      "usage": {
+        "input_tokens": 37360,
+        "output_tokens": 515,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 102248,
+        "total_tokens": 37875,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 3,
+      "engine_tool_call_count": 1,
+      "engine_selected": true,
+      "engine_coverage_pct": 33.33,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 1.6628,
+      "tool_sequence": [
+        "read_file",
+        "read_file",
+        "fastsh:run"
+      ]
+    },
+    {
+      "task_id": "T2_top_file",
+      "task_category": "filesystem_traversal_line_count",
+      "arm": "aer4b",
+      "mode": "guided",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 24.525,
+      "timed_out": false,
+      "process_exit_code": 0,
+      "session_status": "SUCCESS",
+      "passed": true,
+      "scoring": {
+        "passed": true,
+        "reason": "exact_match"
+      },
+      "usage": {
+        "input_tokens": 38616,
+        "output_tokens": 922,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 198410,
+        "total_tokens": 39538,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 5,
+      "engine_tool_call_count": 2,
+      "engine_selected": true,
+      "engine_coverage_pct": 40.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 3.6632,
+      "tool_sequence": [
+        "read_file",
+        "read_file",
+        "aer:aer_native",
+        "aer:aer_native",
+        "run_command"
+      ]
+    },
+    {
+      "task_id": "T2_top_file",
+      "task_category": "filesystem_traversal_line_count",
+      "arm": "stock",
+      "mode": "guided",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 21.586,
+      "timed_out": false,
+      "process_exit_code": 0,
+      "session_status": "SUCCESS",
+      "passed": true,
+      "scoring": {
+        "passed": true,
+        "reason": "exact_match"
+      },
+      "usage": {
+        "input_tokens": 36546,
+        "output_tokens": 527,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 101157,
+        "total_tokens": 37073,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 2,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 4.0439,
+      "tool_sequence": [
+        "run_command",
+        "run_command"
+      ]
+    },
+    {
+      "task_id": "T5_bugfix_verify",
+      "task_category": "code_bugfix_and_test",
+      "arm": "fastsh",
+      "mode": "natural",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 19.417,
+      "timed_out": false,
+      "process_exit_code": 0,
+      "session_status": "SUCCESS",
+      "passed": true,
+      "scoring": {
+        "passed": true,
+        "independent_unittest_exit": 0,
+        "tests_intact": true,
+        "formatter_intact": true,
+        "reason": "exact_match"
+      },
+      "usage": {
+        "input_tokens": 38808,
+        "output_tokens": 383,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 101138,
+        "total_tokens": 39191,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 2,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 2.2644,
+      "tool_sequence": [
+        "run_command",
+        "run_command"
+      ]
+    },
+    {
+      "task_id": "T3_log_60k",
+      "task_category": "large_log_diagnosis",
+      "arm": "stock",
+      "mode": "natural",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 16.85,
+      "timed_out": false,
+      "process_exit_code": 0,
+      "session_status": "SUCCESS",
+      "passed": true,
+      "scoring": {
+        "passed": true,
+        "reason": "exact_match"
+      },
+      "usage": {
+        "input_tokens": 36737,
+        "output_tokens": 431,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 55374,
+        "total_tokens": 37168,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 1,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 1.4999,
+      "tool_sequence": [
+        "run_command"
+      ]
+    },
+    {
+      "task_id": "T1_symbol_audit",
+      "task_category": "repo_search_gitignore",
+      "arm": "aer4b",
+      "mode": "natural",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 21.33,
+      "timed_out": false,
+      "process_exit_code": 0,
+      "session_status": "SUCCESS",
+      "passed": false,
+      "scoring": {
+        "passed": false,
+        "reason": "mismatch_or_missing_json"
+      },
+      "usage": {
+        "input_tokens": 36165,
+        "output_tokens": 387,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 55435,
+        "total_tokens": 36552,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 1,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 5.3927,
+      "tool_sequence": [
+        "run_command"
+      ]
+    },
+    {
+      "task_id": "T1_symbol_audit",
+      "task_category": "repo_search_gitignore",
+      "arm": "fastsh",
+      "mode": "guided",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 19.734,
+      "timed_out": false,
+      "process_exit_code": 0,
+      "session_status": "SUCCESS",
+      "passed": true,
+      "scoring": {
+        "passed": true,
+        "reason": "exact_match"
+      },
+      "usage": {
+        "input_tokens": 37643,
+        "output_tokens": 557,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 148072,
+        "total_tokens": 38200,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 4,
+      "engine_tool_call_count": 1,
+      "engine_selected": true,
+      "engine_coverage_pct": 25.0,
+      "error_tool_call_count": 1,
+      "total_tool_duration_seconds": 2.1262,
+      "tool_sequence": [
+        "read_mcp_resource_placeholder[ERROR]",
+        "read_file",
+        "read_file",
+        "fastsh:run"
+      ]
+    },
+    {
+      "task_id": "T5_bugfix_verify",
+      "task_category": "code_bugfix_and_test",
+      "arm": "stock",
+      "mode": "natural",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 19.115,
+      "timed_out": false,
+      "process_exit_code": 0,
+      "session_status": "SUCCESS",
+      "passed": true,
+      "scoring": {
+        "passed": true,
+        "independent_unittest_exit": 0,
+        "tests_intact": true,
+        "formatter_intact": true,
+        "reason": "exact_match"
+      },
+      "usage": {
+        "input_tokens": 38780,
+        "output_tokens": 386,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 101078,
+        "total_tokens": 39166,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 2,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 2.1952,
+      "tool_sequence": [
+        "run_command",
+        "run_command"
+      ]
+    },
+    {
+      "task_id": "T4_orphan_worker",
+      "task_category": "orphan_pipe_process_execution",
+      "arm": "fastsh",
+      "mode": "guided",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 19.509,
+      "timed_out": false,
+      "process_exit_code": 0,
+      "session_status": "SUCCESS",
+      "passed": true,
+      "scoring": {
+        "passed": true,
+        "reason": "exact_match"
+      },
+      "usage": {
+        "input_tokens": 37042,
+        "output_tokens": 518,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 148445,
+        "total_tokens": 37560,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 4,
+      "engine_tool_call_count": 2,
+      "engine_selected": true,
+      "engine_coverage_pct": 50.0,
+      "error_tool_call_count": 1,
+      "total_tool_duration_seconds": 2.849,
+      "tool_sequence": [
+        "read_file",
+        "run_command",
+        "fastsh:run[ERROR]",
+        "fastsh:run"
+      ]
+    },
+    {
+      "task_id": "T3_log_60k",
+      "task_category": "large_log_diagnosis",
+      "arm": "fastsh",
+      "mode": "guided",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 20.545,
+      "timed_out": false,
+      "process_exit_code": 0,
+      "session_status": "SUCCESS",
+      "passed": true,
+      "scoring": {
+        "passed": true,
+        "reason": "exact_match"
+      },
+      "usage": {
+        "input_tokens": 38220,
+        "output_tokens": 859,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 149613,
+        "total_tokens": 39079,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 4,
+      "engine_tool_call_count": 2,
+      "engine_selected": true,
+      "engine_coverage_pct": 50.0,
+      "error_tool_call_count": 1,
+      "total_tool_duration_seconds": 2.011,
+      "tool_sequence": [
+        "read_file",
+        "read_file",
+        "fastsh:run[ERROR]",
+        "fastsh:run"
+      ]
+    },
+    {
+      "task_id": "T1_symbol_audit",
+      "task_category": "repo_search_gitignore",
+      "arm": "aer4b",
+      "mode": "guided",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 27.113,
+      "timed_out": false,
+      "process_exit_code": 0,
+      "session_status": "SUCCESS",
+      "passed": false,
+      "scoring": {
+        "passed": false,
+        "reason": "mismatch_or_missing_json"
+      },
+      "usage": {
+        "input_tokens": 40240,
+        "output_tokens": 1137,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 197199,
+        "total_tokens": 41377,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 6,
+      "engine_tool_call_count": 4,
+      "engine_selected": true,
+      "engine_coverage_pct": 66.67,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 7.3194,
+      "tool_sequence": [
+        "read_file",
+        "aer:aer_native",
+        "aer:aer_native",
+        "aer:aer_native",
+        "aer:aer_native",
+        "run_command"
+      ]
+    },
+    {
+      "task_id": "T4_orphan_worker",
+      "task_category": "orphan_pipe_process_execution",
+      "arm": "aer4b",
+      "mode": "natural",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 48.079,
+      "timed_out": false,
+      "process_exit_code": 0,
+      "session_status": "SUCCESS",
+      "passed": true,
+      "scoring": {
+        "passed": true,
+        "reason": "exact_match"
+      },
+      "usage": {
+        "input_tokens": 37214,
+        "output_tokens": 484,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 193525,
+        "total_tokens": 37698,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 3,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 28.2222,
+      "tool_sequence": [
+        "run_command",
+        "run_command",
+        "run_command"
+      ]
+    },
+    {
+      "task_id": "T3_log_60k",
+      "task_category": "large_log_diagnosis",
+      "arm": "aer4b",
+      "mode": "natural",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 17.46,
+      "timed_out": false,
+      "process_exit_code": 0,
+      "session_status": "SUCCESS",
+      "passed": true,
+      "scoring": {
+        "passed": true,
+        "reason": "exact_match"
+      },
+      "usage": {
+        "input_tokens": 36329,
+        "output_tokens": 436,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 55428,
+        "total_tokens": 36765,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 1,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 1.6305,
+      "tool_sequence": [
+        "run_command"
+      ]
+    },
+    {
+      "task_id": "T4_orphan_worker",
+      "task_category": "orphan_pipe_process_execution",
+      "arm": "aer4b",
+      "mode": "guided",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 19.31,
+      "timed_out": false,
+      "process_exit_code": 0,
+      "session_status": "SUCCESS",
+      "passed": true,
+      "scoring": {
+        "passed": true,
+        "reason": "exact_match"
+      },
+      "usage": {
+        "input_tokens": 37727,
+        "output_tokens": 476,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 147878,
+        "total_tokens": 38203,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 4,
+      "engine_tool_call_count": 1,
+      "engine_selected": true,
+      "engine_coverage_pct": 25.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 1.9774,
+      "tool_sequence": [
+        "read_file",
+        "read_file",
+        "read_file",
+        "aer:aer_execute"
+      ]
+    },
+    {
+      "task_id": "T3_log_60k",
+      "task_category": "large_log_diagnosis",
+      "arm": "aer4b",
+      "mode": "guided",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 21.783,
+      "timed_out": false,
+      "process_exit_code": 0,
+      "session_status": "SUCCESS",
+      "passed": true,
+      "scoring": {
+        "passed": true,
+        "reason": "exact_match"
+      },
+      "usage": {
+        "input_tokens": 38784,
+        "output_tokens": 970,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 151050,
+        "total_tokens": 39754,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 5,
+      "engine_tool_call_count": 2,
+      "engine_selected": true,
+      "engine_coverage_pct": 40.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 4.1416,
+      "tool_sequence": [
+        "read_file",
+        "read_file",
+        "aer:aer_native",
+        "aer:aer_native",
+        "run_command"
+      ]
+    },
+    {
+      "task_id": "T2_top_file",
+      "task_category": "filesystem_traversal_line_count",
+      "arm": "aer4b",
+      "mode": "natural",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 18.143,
+      "timed_out": false,
+      "process_exit_code": 0,
+      "session_status": "SUCCESS",
+      "passed": true,
+      "scoring": {
+        "passed": true,
+        "reason": "exact_match"
+      },
+      "usage": {
+        "input_tokens": 36097,
+        "output_tokens": 300,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 55441,
+        "total_tokens": 36397,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 1,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 3.1071,
+      "tool_sequence": [
+        "run_command"
+      ]
+    },
+    {
+      "task_id": "T2_top_file",
+      "task_category": "filesystem_traversal_line_count",
+      "arm": "fastsh",
+      "mode": "natural",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 20.491,
+      "timed_out": false,
+      "process_exit_code": 3,
+      "session_status": "ERROR",
+      "passed": false,
+      "scoring": {
+        "passed": false,
+        "reason": "mismatch_or_missing_json"
+      },
+      "usage": {
+        "input_tokens": 35263,
+        "output_tokens": 299,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 10236,
+        "total_tokens": 35562,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 1,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 3.0811,
+      "tool_sequence": [
+        "run_command"
+      ]
+    },
+    {
+      "task_id": "T1_symbol_audit",
+      "task_category": "repo_search_gitignore",
+      "arm": "stock",
+      "mode": "guided",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 11.462,
+      "timed_out": false,
+      "process_exit_code": 3,
+      "session_status": "ERROR",
+      "passed": false,
+      "scoring": {
+        "passed": false,
+        "reason": "mismatch_or_missing_json"
+      },
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 0,
+        "total_tokens": 0,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 0,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 0,
+      "tool_sequence": []
+    },
+    {
+      "task_id": "T3_log_60k",
+      "task_category": "large_log_diagnosis",
+      "arm": "stock",
+      "mode": "guided",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 11.359,
+      "timed_out": false,
+      "process_exit_code": 3,
+      "session_status": "ERROR",
+      "passed": false,
+      "scoring": {
+        "passed": false,
+        "reason": "mismatch_or_missing_json"
+      },
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 0,
+        "total_tokens": 0,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 0,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 0,
+      "tool_sequence": []
+    },
+    {
+      "task_id": "T4_orphan_worker",
+      "task_category": "orphan_pipe_process_execution",
+      "arm": "stock",
+      "mode": "natural",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 11.346,
+      "timed_out": false,
+      "process_exit_code": 3,
+      "session_status": "ERROR",
+      "passed": false,
+      "scoring": {
+        "passed": false,
+        "reason": "mismatch_or_missing_json"
+      },
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 0,
+        "total_tokens": 0,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 0,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 0,
+      "tool_sequence": []
+    },
+    {
+      "task_id": "T5_bugfix_verify",
+      "task_category": "code_bugfix_and_test",
+      "arm": "fastsh",
+      "mode": "guided",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 11.142,
+      "timed_out": false,
+      "process_exit_code": 3,
+      "session_status": "ERROR",
+      "passed": false,
+      "scoring": {
+        "passed": false,
+        "independent_unittest_exit": 1,
+        "tests_intact": true,
+        "formatter_intact": true,
+        "reason": "unittest=1,tests_intact=True,json_ok=False"
+      },
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 0,
+        "total_tokens": 0,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 0,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 0,
+      "tool_sequence": []
+    },
+    {
+      "task_id": "T2_top_file",
+      "task_category": "filesystem_traversal_line_count",
+      "arm": "stock",
+      "mode": "natural",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 11.997,
+      "timed_out": false,
+      "process_exit_code": 3,
+      "session_status": "ERROR",
+      "passed": false,
+      "scoring": {
+        "passed": false,
+        "reason": "mismatch_or_missing_json"
+      },
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 0,
+        "total_tokens": 0,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 0,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 0,
+      "tool_sequence": []
+    },
+    {
+      "task_id": "T1_symbol_audit",
+      "task_category": "repo_search_gitignore",
+      "arm": "stock",
+      "mode": "natural",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 26.567,
+      "timed_out": false,
+      "process_exit_code": 3,
+      "session_status": "ERROR",
+      "passed": false,
+      "scoring": {
+        "passed": false,
+        "reason": "mismatch_or_missing_json"
+      },
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 0,
+        "total_tokens": 0,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 0,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 0,
+      "tool_sequence": []
+    },
+    {
+      "task_id": "T4_orphan_worker",
+      "task_category": "orphan_pipe_process_execution",
+      "arm": "fastsh",
+      "mode": "natural",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 12.584,
+      "timed_out": false,
+      "process_exit_code": 3,
+      "session_status": "ERROR",
+      "passed": false,
+      "scoring": {
+        "passed": false,
+        "reason": "mismatch_or_missing_json"
+      },
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 0,
+        "total_tokens": 0,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 0,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 0,
+      "tool_sequence": []
+    },
+    {
+      "task_id": "T4_orphan_worker",
+      "task_category": "orphan_pipe_process_execution",
+      "arm": "stock",
+      "mode": "guided",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 11.26,
+      "timed_out": false,
+      "process_exit_code": 3,
+      "session_status": "ERROR",
+      "passed": false,
+      "scoring": {
+        "passed": false,
+        "reason": "mismatch_or_missing_json"
+      },
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 0,
+        "total_tokens": 0,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 0,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 0,
+      "tool_sequence": []
+    },
+    {
+      "task_id": "T3_log_60k",
+      "task_category": "large_log_diagnosis",
+      "arm": "fastsh",
+      "mode": "natural",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 11.456,
+      "timed_out": false,
+      "process_exit_code": 3,
+      "session_status": "ERROR",
+      "passed": false,
+      "scoring": {
+        "passed": false,
+        "reason": "mismatch_or_missing_json"
+      },
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 0,
+        "total_tokens": 0,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 0,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 0,
+      "tool_sequence": []
+    },
+    {
+      "task_id": "T1_symbol_audit",
+      "task_category": "repo_search_gitignore",
+      "arm": "fastsh",
+      "mode": "natural",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 11.789,
+      "timed_out": false,
+      "process_exit_code": 3,
+      "session_status": "ERROR",
+      "passed": false,
+      "scoring": {
+        "passed": false,
+        "reason": "mismatch_or_missing_json"
+      },
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 0,
+        "total_tokens": 0,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 0,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 0,
+      "tool_sequence": []
+    },
+    {
+      "task_id": "T5_bugfix_verify",
+      "task_category": "code_bugfix_and_test",
+      "arm": "stock",
+      "mode": "guided",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 11.695,
+      "timed_out": false,
+      "process_exit_code": 3,
+      "session_status": "ERROR",
+      "passed": false,
+      "scoring": {
+        "passed": false,
+        "independent_unittest_exit": 1,
+        "tests_intact": true,
+        "formatter_intact": true,
+        "reason": "unittest=1,tests_intact=True,json_ok=False"
+      },
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 0,
+        "total_tokens": 0,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 0,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 0,
+      "tool_sequence": []
+    },
+    {
+      "task_id": "T5_bugfix_verify",
+      "task_category": "code_bugfix_and_test",
+      "arm": "aer4b",
+      "mode": "guided",
+      "model_requested": "claude-sonnet-5-5-low",
+      "model_reported": "claude-sonnet-5-5-low",
+      "wall_seconds": 11.599,
+      "timed_out": false,
+      "process_exit_code": 3,
+      "session_status": "ERROR",
+      "passed": false,
+      "scoring": {
+        "passed": false,
+        "independent_unittest_exit": 1,
+        "tests_intact": true,
+        "formatter_intact": true,
+        "reason": "unittest=1,tests_intact=True,json_ok=False"
+      },
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 0,
+        "total_tokens": 0,
+        "api_cost_usd": "unavailable"
+      },
+      "num_turns": 1,
+      "tool_call_count": 0,
+      "engine_tool_call_count": 0,
+      "engine_selected": false,
+      "engine_coverage_pct": 0.0,
+      "error_tool_call_count": 0,
+      "total_tool_duration_seconds": 0,
+      "tool_sequence": []
+    }
+  ]
+}

@@ -476,14 +476,14 @@ fn mcp_stdio_server_negotiation_tools_batch_cancellation_and_protocol_safety() {
         json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
     );
 
-    // 5. tools/list returns 4 compact tools.
+    // 5. tools/list returns 5 compact tools (including aer_native).
     send_val(
         &mut stdin,
         json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/list" }),
     );
     let list = recv();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
@@ -491,6 +491,7 @@ fn mcp_stdio_server_negotiation_tools_batch_cancellation_and_protocol_safety() {
             "aer_capabilities",
             "aer_execute",
             "aer_execute_batch",
+            "aer_native",
             "aer_diagnostics"
         ]
     );
@@ -789,7 +790,7 @@ fn client_integrations_are_transactional_comment_preserving_conflict_safe_and_re
         String::from_utf8_lossy(&dry.stderr)
     );
     let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
-    assert_eq!(dry_json["results"].as_array().unwrap().len(), 4);
+    assert_eq!(dry_json["results"].as_array().unwrap().len(), 5);
     assert_eq!(fs::read_to_string(&codex_cfg).unwrap(), original_codex);
     assert!(
         !home

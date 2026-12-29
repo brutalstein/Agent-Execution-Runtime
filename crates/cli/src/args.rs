@@ -7,6 +7,7 @@ use aer_protocol::{Isolation, Network};
 
 use crate::{
     config::parse_env_pair,
+    context_engine::OutputMode,
     error::CliError,
     integrations::{ClientKind, IntegrationScope},
     output::OutputFormat,
@@ -27,7 +28,12 @@ pub enum Command {
     Init {
         trusted_local: bool,
         force: bool,
+        workspaces: Vec<PathBuf>,
     },
+    WorkspaceAllow {
+        path: PathBuf,
+    },
+    WorkspaceList,
     ConfigPath,
     ConfigShow,
     Approve {
@@ -57,8 +63,13 @@ pub enum Command {
         cwd: Option<PathBuf>,
         timeout_ms: Option<u64>,
         output_bytes: Option<usize>,
+        output_mode: Option<OutputMode>,
         isolation: Option<Isolation>,
         network: Option<Network>,
+    },
+    Native {
+        spec_json: String,
+        fresh: bool,
     },
     Mcp {
         max_concurrency: Option<usize>,
@@ -69,6 +80,7 @@ pub enum Command {
         dry_run: bool,
         force: bool,
         with_hook: bool,
+        with_rules: bool,
         home: Option<PathBuf>,
         project: Option<PathBuf>,
     },
@@ -174,6 +186,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
         "init" => {
             let mut trusted_local = false;
             let mut force = false;
+            let mut workspaces = Vec::new();
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -186,6 +199,9 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
                     }
                     "--trusted-local" => trusted_local = true,
                     "--force" => force = true,
+                    "--workspace" => {
+                        workspaces.push(PathBuf::from(next_value(rest, &mut i, "--workspace")?))
+                    }
                     "--config" => {
                         config = Some(PathBuf::from(next_value(rest, &mut i, "--config")?))
                     }
@@ -204,14 +220,17 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
                 command: Command::Init {
                     trusted_local,
                     force,
+                    workspaces,
                 },
             })
         }
+        "workspace" => parse_workspace(rest, config, format),
         "config" => parse_config_subcommand(rest, config, format),
         "approve" => parse_approve(rest, config, format),
         "programs" => parse_programs(rest, config, format),
         "plan" => parse_plan(rest, config, format),
         "run" => parse_run(rest, config, format),
+        "native" => parse_native(rest, config, format),
         "mcp" => parse_mcp(rest, config, format),
         "integrate" => parse_integrate(rest, config, format, false),
         "unintegrate" => parse_integrate(rest, config, format, true),
@@ -504,6 +523,7 @@ fn parse_run(
     let mut cwd = None;
     let mut timeout_ms = None;
     let mut output_bytes = None;
+    let mut output_mode = None;
     let mut isolation = None;
     let mut network = None;
     let mut saw_separator = false;
@@ -531,6 +551,14 @@ fn parse_run(
             }
             "--max-output" => {
                 output_bytes = Some(parse_byte_size(&next_value(rest, &mut i, "--max-output")?)?);
+            }
+            "--output-mode" => {
+                let raw = next_value(rest, &mut i, "--output-mode")?;
+                output_mode = Some(OutputMode::parse(&raw).ok_or_else(|| {
+                    CliError::usage(format!(
+                        "unsupported `--output-mode {raw}` (expected `exact`, `compact`, or `digest`)"
+                    ))
+                })?);
             }
             "--isolation" => {
                 isolation = Some(parse_isolation(&next_value(rest, &mut i, "--isolation")?)?);
@@ -569,9 +597,58 @@ fn parse_run(
             cwd,
             timeout_ms,
             output_bytes,
+            output_mode,
             isolation,
             network,
         },
+    })
+}
+
+fn parse_native(
+    rest: &[String],
+    mut config: Option<PathBuf>,
+    mut format: OutputFormat,
+) -> Result<ParsedCli, CliError> {
+    let mut fresh = false;
+    let mut spec_json: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "-h" | "--help" => {
+                return Ok(ParsedCli {
+                    config,
+                    format,
+                    command: Command::Help(Some("native".into())),
+                });
+            }
+            "--config" => config = Some(PathBuf::from(next_value(rest, &mut i, "--config")?)),
+            "--format" => format = parse_format(&next_value(rest, &mut i, "--format")?)?,
+            "--fresh" => fresh = true,
+            arg if arg.starts_with('-') => {
+                return Err(CliError::usage(format!(
+                    "unknown option `{arg}` for `aer native`"
+                )));
+            }
+            positional => {
+                if spec_json.is_some() {
+                    return Err(CliError::usage(
+                        "`aer native` takes a single JSON operation specification",
+                    ));
+                }
+                spec_json = Some(positional.to_owned());
+            }
+        }
+        i += 1;
+    }
+    let spec_json = spec_json.ok_or_else(|| {
+        CliError::usage(
+            "`aer native` requires a JSON operation spec, e.g. `aer native '{\"op\":\"pwd\"}'`",
+        )
+    })?;
+    Ok(ParsedCli {
+        config,
+        format,
+        command: Command::Native { spec_json, fresh },
     })
 }
 
@@ -643,6 +720,7 @@ fn parse_integrate(
     let mut dry_run = false;
     let mut force = false;
     let mut with_hook = false;
+    let mut with_rules = false;
     let mut home = None;
     let mut project = None;
     let mut i = 0;
@@ -662,6 +740,7 @@ fn parse_integrate(
             "--dry-run" => dry_run = true,
             "--force" => force = true,
             "--with-hook" if !remove => with_hook = true,
+            "--with-rules" if !remove => with_rules = true,
             "--home" => home = Some(PathBuf::from(next_value(rest, &mut i, "--home")?)),
             "--project" => project = Some(PathBuf::from(next_value(rest, &mut i, "--project")?)),
             arg if arg.starts_with('-') => {
@@ -679,7 +758,7 @@ fn parse_integrate(
             client_name => {
                 let Some(client) = ClientKind::parse(client_name) else {
                     return Err(CliError::usage(format!(
-                        "unsupported client `{client_name}` (expected claude, codex, cursor, opencode, or all)"
+                        "unsupported client `{client_name}` (expected antigravity, claude, codex, cursor, opencode, or all)"
                     )));
                 };
                 if !targets.contains(&client) {
@@ -692,7 +771,7 @@ fn parse_integrate(
 
     if targets.is_empty() {
         return Err(CliError::usage(format!(
-            "`aer {cmd_name}` requires a client name: claude, codex, cursor, opencode, or all"
+            "`aer {cmd_name}` requires a client name: antigravity, claude, codex, cursor, opencode, or all"
         )));
     }
 
@@ -715,11 +794,63 @@ fn parse_integrate(
                 dry_run,
                 force,
                 with_hook,
+                with_rules,
                 home,
                 project,
             }
         },
     })
+}
+
+fn parse_workspace(
+    rest: &[String],
+    mut config: Option<PathBuf>,
+    mut format: OutputFormat,
+) -> Result<ParsedCli, CliError> {
+    if rest.is_empty() {
+        return Err(CliError::usage(
+            "usage: aer workspace <allow --path <DIR> | list>",
+        ));
+    }
+    match rest[0].as_str() {
+        "list" => {
+            parse_common_only(&rest[1..], &mut config, &mut format, "workspace list")?;
+            Ok(ParsedCli {
+                config,
+                format,
+                command: Command::WorkspaceList,
+            })
+        }
+        "allow" => {
+            let mut path: Option<PathBuf> = None;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--path" => path = Some(PathBuf::from(next_value(rest, &mut i, "--path")?)),
+                    "--config" => {
+                        config = Some(PathBuf::from(next_value(rest, &mut i, "--config")?))
+                    }
+                    "--format" => format = parse_format(&next_value(rest, &mut i, "--format")?)?,
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown option `{other}` for `aer workspace allow`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let path = path
+                .ok_or_else(|| CliError::usage("`aer workspace allow` requires `--path <DIR>`"))?;
+            Ok(ParsedCli {
+                config,
+                format,
+                command: Command::WorkspaceAllow { path },
+            })
+        }
+        other => Err(CliError::usage(format!(
+            "unknown subcommand `{other}` for `aer workspace` (expected `allow` or `list`)"
+        ))),
+    }
 }
 
 fn parse_integrations_subcommand(
@@ -1122,9 +1253,15 @@ pub fn help_text(topic: Option<&str>) -> &'static str {
              executable metadata while keeping fresh OS Job Objects / cgroups per run)."
         }
         Some("integrate") => {
-            "Usage:\n  aer integrate <claude|codex|cursor|opencode|all> [--scope user|project] [--with-hook] [--dry-run] [--force] [--home <DIR>] [--project <DIR>]\n  aer unintegrate <claude|codex|cursor|opencode|all> [--scope user|project] [--dry-run] [--force] [--home <DIR>] [--project <DIR>]\n  aer integrations status|doctor [--scope user|project] [--home <DIR>] [--project <DIR>] [--format text|json]\n\n\
+            "Usage:\n  aer integrate <antigravity|claude|codex|cursor|opencode|all> [--scope user|project] [--with-hook] [--dry-run] [--force] [--home <DIR>] [--project <DIR>]\n  aer unintegrate <antigravity|claude|codex|cursor|opencode|all> [--scope user|project] [--dry-run] [--force] [--home <DIR>] [--project <DIR>]\n  aer integrations status|doctor [--scope user|project] [--home <DIR>] [--project <DIR>] [--format text|json]\n\n\
              Safely register, inspect, or remove AER integrations for supported AI coding agents.\n\
-             Creates `.aer-backup` files before modifying existing configs and detects conflicts."
+             Preserves original `.aer-backup` snapshots before modifying existing configs and detects conflicts."
+        }
+        Some("native") => {
+            "Usage: aer native [--fresh] [--config <PATH>] [--format text|json] '<JSON_OP>'\n\n\
+             Execute one workspace-authorized read-only native operation in-process\n\
+             (pwd, path_info, stat, list_dir, find_files, search_text, read_file,\n\
+             count_lines, log_query, text_transform, repo_inspect)."
         }
         Some("profile") => {
             "Usage:\n  aer discover [--cwd <DIR>] [--tools git,cargo,...] [--format text|json]\n  aer profile apply --cwd <DIR> [--allow-cwd <DIR>]... [--tools git,cargo,...] [--with-system-root] [--replace] --yes\n\n\
@@ -1158,8 +1295,9 @@ pub fn help_text(topic: Option<&str>) -> &'static str {
                programs list|remove     List or remove approved programs\n\
                plan                     Validate and dry-run admission without launching a process\n\
                run                      Execute an approved program directly through the AER runtime\n\
+               native                   Run a workspace-authorized read-only native operation in-process\n\
                mcp                      Start local stdio MCP server with warm execution session\n\
-               integrate <client|all>   Register AER with claude, codex, cursor, or opencode\n\
+               integrate <client|all>   Register AER with antigravity, claude, codex, cursor, or opencode\n\
                unintegrate <client|all> Safely remove AER entries from client configs\n\
                integrations status|doctor Inspect client detection and integration health\n\
                route-check              Dry-run conservative shell-command eligibility classifier\n\
@@ -1230,6 +1368,7 @@ mod tests {
                 cwd: None,
                 timeout_ms: Some(45_000),
                 output_bytes: None,
+                output_mode: None,
                 isolation: None,
                 network: None,
             }
