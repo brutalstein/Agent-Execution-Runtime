@@ -143,3 +143,35 @@ sandbox.
    Unsupported or unreadable counters remain `None`/`Unavailable` and
    are never fabricated as zero. No serialization framework or wire
    protocol is introduced.
+
+## ADR-0016: Phase 3a public CLI, versioned operator configuration, and reusable integration boundary
+
+Expose `crates/cli` as both a reusable integration library (`aer_cli`)
+and the installable `aer` binary (`cargo install --path crates/cli --locked`),
+preserving `unsafe_code = "forbid"` in `aer-cli`.
+
+- **Single execution pipeline**: `aer_cli::engine` constructs the
+  platform's real native backend (`WindowsBackend` on Windows,
+  `UnixBackend` with optional `aer-linux-resources` on Linux/macOS) and
+  executes exclusively through `aer_runtime::Runtime`. No secondary
+  spawner or shell wrapper is introduced.
+- **Versioned per-user operator config (`schema_version = 1`)**: stored
+  in OS-native per-user locations (`%APPDATA%\aer\config.toml`,
+  `~/Library/Application Support/aer/config.toml`,
+  `$XDG_CONFIG_HOME/aer/config.toml` / `~/.config/aer/config.toml`),
+  overrideable only via `--config` or `AER_CONFIG`—never auto-discovered
+  from untrusted working directories or repositories. Parsed with
+  `serde` + `toml` (`deny_unknown_fields`) and written atomically via
+  same-directory temp file + rename.
+- **Strict separation of authority**: `aer init` defaults to
+  default-deny policy; `--trusted-local` is an explicit operator opt-in
+  with zero approved programs until `aer approve` is invoked.
+  `aer run` requires `--` before `<program> [args...]` to guarantee
+  literal argument forwarding and uses `ctrlc` wired to
+  `CancellationToken::cancel()`.
+- **Output fidelity and machine-readable contract**: text mode writes
+  raw workload stdout to stdout and stderr to stderr without
+  contaminating stdout; JSON mode (`--format json`, schema
+  `0.1-cli-draft`, not a frozen network wire protocol) uses `serde_json`
+  with lossless RFC 4648 base64 + optional UTF-8 fields and structured
+  `ResourceEvidence` / `CleanupEvidence` / `ErrorCategory` records.

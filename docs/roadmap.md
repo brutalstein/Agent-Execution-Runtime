@@ -83,31 +83,34 @@ as an ordinary user in a transient delegated service.
   descendant cleanup and cgroup FD non-inheritance. (Verified on `main`
   commit `4d56201`.)
 
-## Phase 2e: runtime reliability & failure-safety hardening (local candidate)
+## Phase 2e: runtime reliability & failure-safety hardening (verified)
 
-- Make Linux cgroup lifecycle failure-safe with exact-once ownership
-  release (`OwnershipToken`), explicit partial-init cleanup and
-  `CreateError` propagation (no silent leak or duplicate `Drop`).
-- Recheck cancellation and deadline after resource/pipe/attribute
-  preparation and immediately before OS spawn across Linux, macOS, and
-  Windows; safely dispose prepared unused resources or quarantine on
-  disposal failure.
-- Strengthen exceptional post-launch cleanup (`exceptional_cleanup` on
-  Unix pipe setup failure, non-aborting reap failures during cgroup
-  cleanup, Windows backend quarantine on unconfirmed/indeterminate
-  outcomes, duplicate cleanup prevention).
-- Add structured, backward-compatible `CleanupEvidence` and
-  `ResourceEvidence` on `Receipt` separating requested limits,
-  configured/failed status, and observed counters (Linux cgroup v2
-  counters captured before removal; Windows job CPU accounting as
-  `Partial`; unsupported counters remain `None`/`Unavailable`).
-- Add narrow deterministic failure-injection tests across `runtime`,
-  `linux-resources`, `backend-windows`, and `backend-unix`.
-- Gate: local Windows x64 verification complete; Linux, macOS, and
-  Windows ARM64 native tests and real Linux delegated cgroup probes
-  remain unverified until executed on those platforms / CI. Next:
-  privilege separation / namespace isolation, then public CLI execution
-  and MCP adapter.
+Verified on `main` (`25949c6`) across `ubuntu-24.04` (88 Cargo tests +
+delegated Linux cgroup v2 probes), `macos-15` (81 tests),
+`windows-2025` (89 tests), and `windows-11-arm` (89 tests).
+
+## Phase 3a: production-quality execution CLI & integration foundation (local candidate)
+
+- Installable `aer` CLI (`cargo install --path crates/cli --locked`)
+  and reusable `aer_cli` library backed exclusively by `aer-protocol`,
+  `aer-runtime`, and the native Windows/Unix backends.
+- Versioned per-user operator configuration (`schema_version = 1`),
+  `init`, `config path|show`, `approve`, `programs list|remove`,
+  upgraded `doctor` (text + JSON), `plan` (offline & configured
+  dry-run), and `run` (exact `--` arg forwarding, Ctrl+C cancellation,
+  timeout/output bounds, lossless raw stdout/stderr, documented exit
+  codes, and `--format json` structured receipts).
+- Added Linux delegated cgroup v2 pre-launch cancellation and live
+  timeout probes to `aer-cgroup-runtime-probe` (closing the remaining
+  Phase 2e kernel-probe gap).
+- Reproducible baseline overhead benchmark (`baseline_bench` example)
+  comparing direct native execution against `aer run` (text and JSON).
+- Gate: local Windows x64 verification (fmt, clippy, workspace tests,
+  CLI end-to-end suite, release install & quick-start smoke test,
+  baseline benchmark). Linux, macOS, and Windows ARM64 native execution
+  and real Linux delegated cgroup probes remain unverified until the
+  four-platform CI gate passes. Next: Phase 3b AI-client integrations
+  (`aer integrate ...`) and official MCP server adapter.
 
 ## Phase 2: verified isolation and portability
 

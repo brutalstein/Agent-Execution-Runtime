@@ -12,7 +12,11 @@ Never claim a complete sandbox for a trusted-local backend. Do not expose truste
 
 ## Supply chain and reporting
 
-Use locked builds, review dependency updates and pin GitHub Actions to reviewed full commit SHAs. Phase 0 and 1a had no third-party Rust dependencies. Phase 1b pins windows-sys and windows-link for Windows. Phase 1c pins libc for Linux/macOS. Review native unsafe code separately if introduced.
+Use locked builds, review dependency updates and pin GitHub Actions to reviewed full commit SHAs. Phase 0 and 1a had no third-party Rust dependencies. Phase 1b pins windows-sys and windows-link for Windows. Phase 1c pins libc for Linux/macOS. Phase 3a adds `serde`, `serde_json`, `toml`, and `ctrlc` (locked in `Cargo.lock`) exclusively to `aer-cli`, which retains `unsafe_code = "forbid"`. Review native unsafe code separately if introduced.
+
+## CLI configuration trust boundary
+
+Operator configuration (`config.toml`) is resolved strictly from `--config`, `AER_CONFIG`, or the OS-native per-user configuration directory—never auto-discovered from untrusted working directories or repositories. Same-user configuration is an operator convenience and authorization ledger, NOT a hostile-code security boundary: any process running as the same user can edit files owned by that user. Default `aer init` grants zero execution authority; `aer approve` is an explicit operator action separate from agent `aer run` requests. `aer config show`, `aer programs list`, and `aer doctor` redact environment variable values to avoid secret disclosure in default output.
 
 Report suspected vulnerabilities privately to the repository maintainer, preferably through GitHub's private vulnerability reporting if enabled. Do not post exploit details publicly. No security response SLA or supported production version is promised during phase 0.
 
