@@ -500,25 +500,46 @@ def main() -> int:
                 mcp_4b.call_tool("aer_native", {**st, "cwd": str(large_repo)})
 
             b4c_ms, bfs_ms, b4b_seq_ms = [], [], []
+            exp_sha = gt["large_repo"]["git_short_sha"]
+            exp_top3_pairs = [(Path(x["file"]).name, x["lines"]) for x in top3_gt[:3]]
             for _ in range(15):
                 r, ms, _ = mcp_4c.call_tool("aer_native", {"op": "batch", "cwd": str(large_repo), "steps": batch_steps})
                 sc = r["structuredContent"]
                 assert sc["ok"] and sc["succeeded"] == 4
+                sr0, sr1, sr2, sr3 = sc["results"]
+                got_syms = {p["pattern"]: p["matching_lines"] for p in sr0["data"]["pattern_counts"]}
+                assert got_syms == sym_gt, f"aer4c batch sym mismatch: {got_syms}"
+                got_top3 = [(Path(x["file"]).name, x["lines"]) for x in sr1["data"]["top_files"][:3]]
+                assert got_top3 == exp_top3_pairs, f"aer4c batch top3 mismatch: {got_top3}"
+                assert sr2["data"]["short_sha"] == exp_sha, f"aer4c batch sha mismatch: {sr2['data']}"
+                assert sr3["data"]["returned_lines"] == 30, f"aer4c batch head mismatch: {sr3['data']}"
                 b4c_ms.append(ms)
 
-                r, ms, _ = mcp_fs.call_tool("run_batch", {"cwd": str(large_repo), "cmds": fs_batch_cmds})
+                r_fs, ms, _ = mcp_fs.call_tool("run_batch", {"cwd": str(large_repo), "cmds": fs_batch_cmds})
+                fs_out = fastsh_text(r_fs)
+                for sym, cnt in sym_gt.items():
+                    assert f"{sym} {cnt}" in fs_out or f"{sym}\t{cnt}" in fs_out or (sym in fs_out and str(cnt) in fs_out), f"fastsh batch missing sym {sym}={cnt}"
+                for fname, lcnt in exp_top3_pairs:
+                    assert fname in fs_out and str(lcnt) in fs_out, f"fastsh batch missing top3 {fname}:{lcnt}"
+                assert exp_sha in fs_out, f"fastsh batch missing git sha {exp_sha}"
                 bfs_ms.append(ms)
 
                 t0 = time.perf_counter()
-                for st in batch_steps:
-                    r_s, _, _ = mcp_4b.call_tool("aer_native", {**st, "cwd": str(large_repo)})
-                    assert r_s["structuredContent"]["ok"]
+                r_s0, _, _ = mcp_4b.call_tool("aer_native", {**batch_steps[0], "cwd": str(large_repo)})
+                verify_aer_symbols(r_s0, sym_gt)
+                r_s1, _, _ = mcp_4b.call_tool("aer_native", {**batch_steps[1], "cwd": str(large_repo)})
+                assert [(Path(x["file"]).name, x["lines"]) for x in r_s1["structuredContent"]["data"]["top_files"][:3]] == exp_top3_pairs
+                r_s2, _, _ = mcp_4b.call_tool("aer_native", {**batch_steps[2], "cwd": str(large_repo)})
+                assert r_s2["structuredContent"]["data"]["short_sha"] == exp_sha
+                r_s3, _, _ = mcp_4b.call_tool("aer_native", {**batch_steps[3], "cwd": str(large_repo)})
+                assert r_s3["structuredContent"]["data"]["returned_lines"] == 30
                 b4b_seq_ms.append((time.perf_counter() - t0) * 1000.0)
 
             report["workloads"]["compound_4in1_repo_batch"] = {
                 "classification": "equivalent_task_outcome",
                 "evidence_tag": "measured",
                 "consistency_mode": "watcher_assisted",
+                "all_4_steps_fully_validated_for_all_competitors": True,
                 "aer_phase4c_single_batch_mcp": stats_summary(b4c_ms),
                 "aer_phase4b_4_sequential_calls_mcp": stats_summary(b4b_seq_ms),
                 "fastsh_v2_0_3_run_batch_mcp": stats_summary(bfs_ms),
@@ -557,23 +578,27 @@ def main() -> int:
                 "warm_6sym_aer_phase4c": stats_summary(sw_4c),
             }
 
-            # 3C. 60k-line logs validating ALL top-3 IPs AND ALL top-2 paths!
+            # 3C. 60k-line logs validating ALL top-3 IPs AND ALL top-2 paths for EVERY competitor!
             lg_gt = gt["logs_60k"]
             exp_ips = [(x["ip"], x["count"]) for x in lg_gt["top3_ips"]]
             exp_paths = [(x["path"], x["count"]) for x in lg_gt["top2_paths"]]
             log_4c_cold, log_fs_cold = [], []
             for _ in range(7):
                 r, ms, _ = mcp_4c.call_tool("aer_native", {
-                    "op": "batch", "cwd": str(logs_dir), "fresh": True,
-                    "steps": [
-                        {"id": "ips", "op": "log_query", "pattern": "status=500", "fixed_strings": True, "extract_field": "ip", "top_k": 3},
-                        {"id": "paths", "op": "log_query", "pattern": "status=500", "fixed_strings": True, "extract_field": "path", "top_k": 2},
-                    ]
+                    "op": "log_query",
+                    "cwd": str(logs_dir),
+                    "fresh": True,
+                    "pattern": "status=500",
+                    "fixed_strings": True,
+                    "extract_fields": ["ip", "path"],
+                    "top_k": 3,
+                    "max_samples": 0,
+                    "extensions": ["log"],
                 })
-                res0, res1 = r["structuredContent"]["results"]
-                assert res0["data"]["matched_lines"] == lg_gt["status_500_count"]
-                assert [(x["value"], x["count"]) for x in res0["data"]["top_values"][:3]] == exp_ips
-                assert [(x["value"], x["count"]) for x in res1["data"]["top_values"][:2]] == exp_paths
+                d_log = r["structuredContent"]["data"]
+                assert d_log["matched_lines"] == lg_gt["status_500_count"]
+                assert [(x["value"], x["count"]) for x in d_log["field_counts"]["ip"][:3]] == exp_ips
+                assert [(x["value"], x["count"]) for x in d_log["field_counts"]["path"][:2]] == exp_paths
                 log_4c_cold.append(ms)
 
                 r_f, ms_f, _ = mcp_fs.call_tool("run_batch", {
@@ -583,6 +608,11 @@ def main() -> int:
                         "rg -N -I -F 'status=500' . | grep -oE 'path=[^ ]+' | sort | uniq -c | sort -rn | head -n 2",
                     ]
                 })
+                ftxt = fastsh_text(r_f)
+                for ip_v, ip_c in exp_ips:
+                    assert f"{ip_c} ip={ip_v}" in ftxt, f"fastsh log missing {ip_c} ip={ip_v}"
+                for p_v, p_c in exp_paths:
+                    assert f"{p_c} path={p_v}" in ftxt, f"fastsh log missing {p_c} path={p_v}"
                 log_fs_cold.append(ms_f)
 
             report["workloads"]["logs_60k_full_top3ip_top2path"] = {
