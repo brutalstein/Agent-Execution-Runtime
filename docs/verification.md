@@ -42,6 +42,14 @@ descriptor test has a positive control and covers 68 post-warmup
 execution attempts; it does not prove child descriptor inheritance
 is restricted. The Unix trust boundary documents this explicitly.
 
+## Phase 2a candidate
+
+Linux native tests exercise a plain-launch positive control and eight
+AER launches with inheritable synthetic file and socket descriptors.
+A private boundary-error injection checks that exec is refused while
+the actual OS errno is preserved. No equivalent Darwin claim yet.
+Run the full matrix and inspect the native Linux test logs.
+
 ## Acceptance discipline
 
 - Reproduce failure, add a regression test, fix the root cause, then rerun relevant tests.

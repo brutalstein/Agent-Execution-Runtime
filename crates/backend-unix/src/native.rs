@@ -78,11 +78,12 @@ impl Image {
 
     // Called only in the post-fork pre-exec context. No allocation, locks,
     // logging, formatting, or Rust destructors on the successful exec path.
-    fn enter(&self) -> io::Result<()> {
+    fn enter(&self, descriptor_boundary: fn() -> io::Result<()>) -> io::Result<()> {
         // SAFETY: setsid is async-signal-safe; no input pointers.
         if unsafe { libc::setsid() } == -1 {
             return Err(io::Error::last_os_error());
         }
+        descriptor_boundary()?;
         // SAFETY: path and both null-terminated arrays are live. execve
         // does not perform execvp's ENOEXEC shell fallback.
         unsafe {
@@ -96,7 +97,45 @@ impl Image {
     }
 }
 
+/// Mark every ambient descriptor above stderr close-on-exec in the
+/// forked child. Unlike closing them now, this preserves Rust's internal
+/// spawn-error pipe until exec succeeds (or an error is reported).
+#[cfg(target_os = "linux")]
+fn descriptor_boundary() -> io::Result<()> {
+    // SAFETY: scalar syscall arguments, no pointers or allocation. The
+    // forked child's descriptor table is separate from its parent's.
+    // Linux 5.11+ supports CLOSE_RANGE_CLOEXEC. No insecure fallback.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_uint,
+            libc::c_uint::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+// The Darwin backend still requires a trusted host that marks unrelated
+// descriptors close-on-exec. Its launch boundary is a separate milestone.
+#[cfg(target_os = "macos")]
+fn descriptor_boundary() -> io::Result<()> {
+    Ok(())
+}
+
 fn launch(config: &UnixBackend, request: &ValidatedRequest) -> io::Result<Child> {
+    launch_with_boundary(config, request, descriptor_boundary)
+}
+
+fn launch_with_boundary(
+    config: &UnixBackend,
+    request: &ValidatedRequest,
+    boundary: fn() -> io::Result<()>,
+) -> io::Result<Child> {
     let image = Image::new(config, request)?;
     let mut command = Command::new(OsStr::from_bytes(config.executable().as_bytes()));
     command
@@ -107,7 +146,7 @@ fn launch(config: &UnixBackend, request: &ValidatedRequest) -> io::Result<Child>
         .stderr(Stdio::piped());
     // SAFETY: all exec data was allocated before fork. enter performs only
     // async-signal-safe system calls and reads owned immutable memory.
-    unsafe { command.pre_exec(move || image.enter()) };
+    unsafe { command.pre_exec(move || image.enter(boundary)) };
     command.spawn()
 }
 
@@ -427,6 +466,34 @@ mod tests {
         );
         assert!(!group_error_allows_verification(Some(libc::EINVAL), true));
         assert!(!group_error_allows_verification(None, true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_descriptor_boundary_refuses_exec() {
+        // Inject a deterministic, async-signal-safe failure in the private
+        // launch path, not a public or agent-controlled policy switch.
+        fn unavailable() -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::ENOSYS))
+        }
+
+        let config = UnixBackend::new(
+            "fixture".into(),
+            std::env::current_exe().unwrap(),
+            std::env::current_dir().unwrap(),
+            vec![],
+        )
+        .unwrap();
+        let request = Request {
+            program: "fixture".into(),
+            args: vec!["--list".into()],
+            requirements: Requirements::default(),
+            limits: Limits::default(),
+        }
+        .validate()
+        .unwrap();
+        let error = launch_with_boundary(&config, &request, unavailable).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSYS));
     }
 
     #[test]

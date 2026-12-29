@@ -38,6 +38,13 @@ containment and full native error injection are still open.
 
 Implement a minimal, explicit local direct-exec path; reject untrusted callers. Define executable/cwd/env authorization, native argument fidelity, no-shell default, bounded streaming, timeout/cancellation, real exit status, cleanup and indeterminate outcomes. Windows and Unix process-tree containment need native tests; never represent that containment as a sandbox. Wire schemas and golden fixtures only when real semantics exist. Gate: native CI proves no false success, bounded output and cleanup on every claimed platform, including descendant-held pipes and failure injection.
 
+## Phase 2a: Linux ambient descriptor boundary (candidate)
+
+Fail closed using native close_range(CLOSE_RANGE_CLOEXEC) before execve.
+Gate: positive control exposing synthetic host file/socket descriptors,
+negative AER tests, unchanged parent state, injected unavailable-kernel
+error and full platform CI. macOS inheritance remains a separate gate.
+
 ## Phase 2: verified isolation and portability
 
 Evaluate OS-native and existing sandbox backends. Verify required read/write/network restrictions and lifecycle behavior for each platform, including symlink/junction escape and network bypass tests. Gate: reject unsupported restrictions and pass negative tests; declare limitations and supported environments precisely.

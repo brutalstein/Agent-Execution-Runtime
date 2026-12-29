@@ -18,8 +18,13 @@ Report suspected vulnerabilities privately to the repository maintainer, prefera
 
 ## Unix descriptor inheritance
 
-The current trusted-local Unix backend relies on the embedding host to
-mark unrelated descriptors close-on-exec. The parent FD inventory tests
-do not verify isolation of inherited child handles. Do not expose this
-backend to untrusted callers or claim a secure descriptor boundary until
-native enforcement and negative tests establish it.
+The Linux Phase 2a candidate marks ambient descriptors above stderr
+close-on-exec in the forked child and refuses launch on boundary failure.
+It requires Linux 5.11+ and permission to use close_range. The parent
+descriptor inventory regression alone is not evidence of inheritance
+restriction; separate native positive/negative tests are required.
+The macOS backend still relies on the embedding host to mark unrelated
+descriptors close-on-exec. Trusted hosts must not create new inheritable
+descriptors in asynchronous child-side handlers after the boundary.
+Do not expose either trusted-local backend to untrusted callers.
+Descriptor hygiene does not provide filesystem, network or IPC isolation.

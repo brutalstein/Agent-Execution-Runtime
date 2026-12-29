@@ -55,13 +55,40 @@ other remains active until separately released and returns its exact
 output. A native unit regression refuses group signals without owned
 child-wait evidence.
 
-These checks are not a sandbox. In particular, the current Unix
-pre-exec path does not close arbitrary non-CLOEXEC descriptors inherited
-from the embedding host. The trusted embedding host must ensure that
-unrelated handles are close-on-exec. Before an untrusted or remote API
-is exposed, implement and verify a fail-closed descriptor inheritance
-boundary (e.g. Linux close_range(CLOSE_RANGE_CLOEXEC), or a verified
-Darwin spawn file-actions/CLOEXEC-default strategy). Do not assume
-process groups, environment clearing, or this parent leak test enforce
-that boundary. CPU, memory and disk quotas, strong descendant
+These checks are not a sandbox. See the separate Linux descriptor
+boundary below. macOS still requires a trusted host to mark unrelated
+descriptors close-on-exec. CPU, memory and disk quotas, strong descendant
 containment and comprehensive native fault injection remain deferred.
+
+## Phase 2a: Linux descriptor boundary candidate
+
+Before execve, the forked Linux child invokes close_range with
+CLOSE_RANGE_CLOEXEC for descriptors 3 through UINT_MAX. This operates
+on the child's descriptor table without changing the parent's flags.
+Marking rather than immediately closing preserves the spawn-error pipe
+until exec, so pre-exec and exec failures remain observable. A failed
+syscall refuses execution; no enumeration-based fallback or lowered
+RLIMIT_NOFILE assumption. Linux 5.11+ and a kernel/security policy that
+permits this syscall are required. As with other pre-exec invariants,
+the embedding host must not install asynchronous handlers that open
+new inheritable descriptors in the child between the boundary and exec.
+
+A dedicated Linux integration process duplicates a synthetic file and
+socket without CLOEXEC at high descriptor numbers. It proves that a
+plain host launch exposes both, then runs the same fixture eight times
+through AER and requires both to be absent on every run, with unchanged
+parent flags and exact output. A private injected ENOSYS verifies the
+spawn-error path. This boundary is not filesystem isolation, IPC
+isolation, credential isolation or a security sandbox. It does not
+claim that child programs cannot open new descriptors after exec.
+
+Darwin follow-up: investigate a dedicated posix_spawn implementation
+using POSIX_SPAWN_CLOEXEC_DEFAULT, explicit standard-stream actions and
+session creation. Preserve cwd, signal semantics, wait ownership,
+failure reporting and the existing native tests. Do not enable a
+macOS descriptor-boundary claim until negative native tests pass.
+
+References:
+- https://man7.org/linux/man-pages/man2/close_range.2.html
+- https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/spawn.h
+- https://chromium.googlesource.com/chromium/src/+/main/base/process/launch_mac.cc
