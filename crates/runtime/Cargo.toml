@@ -1,0 +1,22 @@
+[package]
+name = "aer-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+aer-protocol = { path = "../protocol" }
+
+[features]
+test-fixtures = []
+
+[[bin]]
+name = "aer-test-fixture"
+path = "tests/fixtures/child.rs"
+required-features = ["test-fixtures"]
+
+[lints]
+workspace = true

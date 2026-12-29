@@ -58,10 +58,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Lint
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Test
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --all-features --locked
       - name: Release build
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: cargo build --workspace --release --locked

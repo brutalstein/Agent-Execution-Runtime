@@ -16,13 +16,21 @@ Admission takes a validated request, verified backend capabilities, and independ
 
 ## Lifecycle
 
-Accepted -> Running | Cancelled | SpawnFailed | Indeterminate.
+Accepted -> Running | Cancelled | TimedOut | SpawnFailed | Indeterminate.
 Running -> Exited | Cancelled | TimedOut | Indeterminate.
 Every other transition, including terminal-to-terminal or duplicate transition, is rejected.
 
-Accepted means an operation was admitted and recorded, not started. Running means successful launch is known. Exited requires observed exit status; nonzero exit is not success. Cancelled or TimedOut require observed termination and cleanup (pre-start cancellation needs no cleanup). SpawnFailed means non-execution is known. Indeterminate is required when launch, final status or required cleanup cannot be established. Terminal states are immutable; concurrency arbitration and durable publication are future runtime obligations.
+Accepted means an operation was admitted and recorded, not started. Running means successful launch is known. Exited requires observed exit status; nonzero exit is not success. Cancelled or TimedOut require observed termination and cleanup if launched. A pre-start cancellation or deadline expiration requires reliable evidence of non-execution. SpawnFailed means non-execution is known. Indeterminate is required when launch, final status or required cleanup cannot be established. Terminal states are immutable; concurrency arbitration and durable publication are future runtime obligations.
 
 Rejections happen before Accepted and are not process failures.
+
+## Phase 1a runtime receipt (in-process only)
+
+Runtime validates and admits before dispatch. Each accepted request gets a monotonic runtime-local ID. It dispatches at most once, with the original literal arguments, cancellation intent and an absolute monotonic deadline. The trusted backend is responsible for actual enforcement and executable/workspace/environment authorization. There is no general backend yet. A synchronous blocked backend cannot be preempted by this layer.
+
+Backend reports distinguish known non-execution, termination with cleanup evidence, and indeterminate execution. Unconfirmed cleanup cannot produce an Exited/Cancelled/TimedOut receipt. Contradictory cancellation/deadline claims become Indeterminate. A late return alone does not prove when the process exited; the backend must arbitrate real deadline/exit races. An exited-zero result describes only exit status and reported cleanup, never task correctness.
+
+Output is raw bytes with one aggregate retention budget across stdout/stderr, plus independent truncation and stream-completeness flags; unavailable is distinct from empty. A returned capture exceeding the request budget is discarded and the outcome becomes Indeterminate. The buffer does not enforce process I/O, pipe cleanup, or a whole-process memory budget. Runtime IDs are not durable/global and receipts are not signed evidence. No automatic retry. No wire service, OS sandbox, or production execution API is exposed.
 
 ## Deferred wire/result requirements
 
