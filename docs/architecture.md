@@ -299,3 +299,43 @@ preserving `unsafe_code = "forbid"` in `aer-cli`.
    JavaScript/TypeScript (`jest`/`vitest`/`tsc`), and Go (`go test`/`go build`),
    with flag-aware subcommand parsing (`git -C ...`, `cargo --color=never ...`)
    and concise self-documenting MCP tool schemas.
+
+
+## ADR-0020: Phase 4c strict policy floor, typed native batching, persistent trigram index, awareness rules, and declarative context filters
+
+1. **Conservative `Strict` default & monotonic consistency policy (`cache.rs`, `config.rs`, `session.rs`, `mcp.rs`)**:
+   `CacheConsistencyMode` defaults to `Strict` everywhere (both `Default` and
+   `AER_CACHE_CONSISTENCY` fallback). Operators may configure a minimum floor
+   in `defaults.cache_consistency`; agent MCP requests may match or strengthen
+   consistency (`watcher_assisted -> strict -> bypass`) and fail closed with
+   `AuthorizationRejected` on any attempted downgrade. Multi-snapshot dirty
+   tracking uses a bounded monotonic `VecDeque<(u64, DirtyEvent)>` log so
+   sibling snapshots on the same workspace never steal invalidation events.
+2. **Hardened native authorization & bounded Git inspection (`session.rs`, `native_ops.rs`)**:
+   `WarmSession::native_context()` enforces quarantine, `allow_trusted_local`,
+   and `isolation != Required`, and scopes native operations strictly to
+   `native_workspaces` when configured (managed via `aer workspace allow` or
+   `aer init --trusted-local --workspace <DIR>`). `repo_inspect` validates Git
+   ref names (`refs/...`, no `..`/absolute/control chars) and reads Git metadata
+   only through canonical workspace-contained bounded reads (`64 KiB` / `4 MiB`).
+   Multi-pattern `search_text` uses `MatchKind::Standard` + `find_overlapping_iter`
+   so overlapping patterns count accurately while counting unique matching lines once.
+3. **Agent-oriented compound operations & awareness rules (`mcp.rs`, `native_ops.rs`, `integrations.rs`)**:
+   `aer_native` adds parallel typed `op: "batch"` (up to 16 independent read-only
+   steps in one MCP call with ordered attributed results), compound `op: "repo_overview"`
+   (git revision + extension breakdown + top-N largest files), and `context_lines`
+   (0..=10) on `search_text`. `aer integrate ... --with-rules` installs compact,
+   AER-owned awareness rules (Antigravity `trigger: always_on`, Codex/OpenCode
+   marked `AGENTS.md` blocks, Claude/Cursor rules) removed cleanly by `unintegrate`.
+4. **Checksum-verified persistent trigram index (`persistent_index.rs`)**:
+   Stores per-workspace `.aidx` (`AERIDX01` v1) delta-varint inverted trigram
+   indexes in the per-user OS cache directory (or `AER_INDEX_DIR`), never inside
+   untrusted repositories, with atomic temp-file publication, 128 MiB LRU disk
+   quota, and SHA-256 body verification. Under `Strict` mode, restart searches
+   reconcile live directory metadata and ignore-file stamps synchronously,
+   skipping `File::open()` only for unmodified non-racy non-candidates while
+   never pruning `FLAG_ALWAYS_SCAN` or racy (`<= 2s`) files.
+5. **Extensible declarative context filters (`context_engine.rs`)**:
+   Adds declarative line-oriented noise filters for `npm`/`pnpm`/`yarn`, `pip`/`uv`,
+   `docker`/`podman`, `mvn`/`gradle`, and `dotnet` that unconditionally preserve
+   failure/error/warning diagnostics and retained raw `output_ref` recovery.

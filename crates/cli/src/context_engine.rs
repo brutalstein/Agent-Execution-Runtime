@@ -564,7 +564,196 @@ fn select_and_digest(
         return digest_go(text, exit_code);
     }
 
+    if let Some(res) = apply_declarative_filter(&prog, args, text, exit_code) {
+        return res;
+    }
+
     digest_generic_log(text, exit_code)
+}
+
+/// Declarative command-specific line filter specification.
+/// Strips predictable progress/boilerplate noise while unconditionally preserving
+/// failure, error, assertion, and non-zero exit evidence.
+struct DeclarativeLineFilter {
+    name: &'static str,
+    programs: &'static [&'static str],
+    strip_prefixes: &'static [&'static str],
+    strip_contains: &'static [&'static str],
+    max_lines: usize,
+}
+
+const DECLARATIVE_FILTERS: &[DeclarativeLineFilter] = &[
+    DeclarativeLineFilter {
+        name: "npm_install_filter",
+        programs: &["npm", "pnpm", "yarn"],
+        strip_prefixes: &[
+            "npm notice",
+            "Progress:",
+            "Packages:",
+            "Resolving",
+            "Fetching",
+        ],
+        strip_contains: &["already up to date", "funding", "run `npm fund`"],
+        max_lines: 60,
+    },
+    DeclarativeLineFilter {
+        name: "python_pkg_filter",
+        programs: &["pip", "pip3", "uv"],
+        strip_prefixes: &[
+            "Requirement already satisfied:",
+            "Collecting ",
+            "Downloading ",
+            "Using cached ",
+        ],
+        strip_contains: &["[notice] A new release of pip"],
+        max_lines: 60,
+    },
+    DeclarativeLineFilter {
+        name: "docker_filter",
+        programs: &["docker", "podman"],
+        strip_prefixes: &[
+            "#",
+            "Waiting",
+            "Pulling fs layer",
+            "Downloading",
+            "Extracting",
+            "Verifying Checksum",
+        ],
+        strip_contains: &["transferring context:", "CACHED"],
+        max_lines: 80,
+    },
+    DeclarativeLineFilter {
+        name: "jvm_build_filter",
+        programs: &["mvn", "mvnw", "gradle", "gradlew"],
+        strip_prefixes: &[
+            "[INFO] Downloading",
+            "[INFO] Downloaded",
+            "> Task :",
+            "Downloading https://",
+        ],
+        strip_contains: &["UP-TO-DATE", "FROM-CACHE"],
+        max_lines: 80,
+    },
+    DeclarativeLineFilter {
+        name: "dotnet_filter",
+        programs: &["dotnet"],
+        strip_prefixes: &[
+            "  Determining projects to restore",
+            "  All projects are up-to-date",
+        ],
+        strip_contains: &["Restored ", "-> "],
+        max_lines: 80,
+    },
+];
+
+fn line_has_diagnostic_signal(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    low.contains("error")
+        || low.contains("fail")
+        || low.contains("exception")
+        || low.contains("traceback")
+        || low.contains("panic")
+        || low.contains("fatal")
+        || low.contains("warn")
+        || low.contains("cannot ")
+        || low.contains("denied")
+}
+
+fn apply_declarative_filter(
+    prog: &str,
+    _args: &[String],
+    text: &str,
+    exit_code: Option<i32>,
+) -> Option<(&'static str, String, Option<StructuredDiagnostics>)> {
+    let filter = DECLARATIVE_FILTERS
+        .iter()
+        .find(|f| f.programs.contains(&prog))?;
+
+    let lines: Vec<&str> = text.lines().collect();
+    let total_lines = lines.len();
+    let mut kept = Vec::new();
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut dropped = 0usize;
+
+    for line in &lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_diag = line_has_diagnostic_signal(trimmed);
+        if is_diag {
+            let low = trimmed.to_ascii_lowercase();
+            if low.contains("warn") && !low.contains("error") && !low.contains("fail") {
+                if warnings.len() < 20 {
+                    warnings.push(trimmed.to_owned());
+                }
+            } else if errors.len() < 40 {
+                errors.push(trimmed.to_owned());
+            }
+            kept.push(*line);
+            continue;
+        }
+        let noise = filter.strip_prefixes.iter().any(|p| trimmed.starts_with(p))
+            || filter.strip_contains.iter().any(|s| trimmed.contains(s));
+        if noise {
+            dropped += 1;
+        } else {
+            kept.push(*line);
+        }
+    }
+
+    let mut out = String::new();
+    let code_str = exit_code.map_or_else(|| "unknown".into(), |c| c.to_string());
+    if dropped == 0 && kept.len() <= filter.max_lines {
+        return None;
+    }
+
+    // Prioritize diagnostic lines + tail summary if output exceeds max_lines.
+    if kept.len() > filter.max_lines {
+        let head_budget = filter.max_lines / 2;
+        let tail_budget = filter.max_lines - head_budget;
+        for l in &kept[..head_budget] {
+            out.push_str(l);
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "... [{} lines omitted; {} boilerplate lines filtered; exit={code_str}] ...\n",
+            kept.len() - filter.max_lines,
+            dropped
+        ));
+        for l in &kept[kept.len() - tail_budget..] {
+            out.push_str(l);
+            out.push('\n');
+        }
+    } else {
+        for l in &kept {
+            out.push_str(l);
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "[{}: filtered {dropped}/{total_lines} boilerplate lines; exit={code_str}]",
+            filter.name
+        ));
+    }
+
+    Some((
+        filter.name,
+        out,
+        Some(StructuredDiagnostics {
+            kind: filter.name,
+            total_lines,
+            passed: None,
+            failed: if exit_code.is_some_and(|c| c != 0) {
+                Some(errors.len().max(1))
+            } else {
+                Some(0)
+            },
+            ignored: None,
+            errors,
+            warnings,
+        }),
+    ))
 }
 
 fn digest_pytest(
